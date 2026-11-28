@@ -280,7 +280,7 @@ class Batch:
                     for end, hx in tr.lact:
                         if end > tc:
                             msk |= (GXT.numpy() - hx).__abs__() < HGUARD
-                if TT_ON and t > 0 and int(m['nb'][t]) <= 0 and int(s['type'][t]) == 1 and int(s['type'][t - 1]) == 1:
+                if TT_ON and t > 0 and int(m['nb'][t]) > 0 and int(s['type'][t]) == 1 and int(s['type'][t - 1]) == 1:
                     msk |= np.abs(GXT.numpy() - GXT[int(s['y'][t - 1])].item()) < TT_GAP
                 if msk.any() and not msk.all():
                     blk[j, t - c0] = msk
