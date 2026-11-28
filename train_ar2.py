@@ -73,7 +73,9 @@ SSP = float(os.environ.get('SSP', '0.0'))    # 逐音概率：这一整首全程
 # 长条避让：只治「超长 hold」。短 hold 是节奏的一部分，真谱本来就会压在上面；
 # 但超过 HLONG 秒的长条会在屏幕上拉成一整条，note 压进去观感直接毁
 HGUARD = float(os.environ.get('HGUARD', '0.0'))   # 距长条中心 <HGUARD 的格直接禁；0=关
-HLONG = float(os.environ.get('HLONG', '2.0'))     # 超过这么多秒才算长条                              # scheduled sampling 的前缀长度占整曲比例
+HLONG = float(os.environ.get('HLONG', '2.0'))     # 超过这么多秒才算长条
+# 只禁 Tap(1) 和 Hold(2) 压长条。Drag 顺着长条滑、Flick 划过都是谱师常用手法，放行
+HGUARD_TY = (1, 2)                              # scheduled sampling 的前缀长度占整曲比例
 # 塑形罚：沿用 train_ar 默认开着的那两条（跨拍半叠禁带、同拍最小间距），单位是坐标所以与格子数无关
 BANW = float(os.environ.get('BANW', '2.0'))
 GAPLO = float(os.environ.get('GAPLO', '20.0'))
@@ -212,7 +214,8 @@ def feats(ns):
 def make_song(ns, sid):
     x = np.array([float(z.get('x_abs', z.get('x', 0)) or 0) for z in ns], np.float32)
     y = np.array([x2g(v) for v in x], np.int64)
-    return {'x': x, 'y': y, 'rhy': rhythm_feats(ns), 'meta': song_meta(ns), 'sid': int(sid)}
+    return {'x': x, 'y': y, 'rhy': rhythm_feats(ns), 'meta': song_meta(ns), 'sid': int(sid),
+            'type': np.array([int(z.get('type', 1)) for z in ns], np.int64)}   # 长条避让要按类型放行 drag/flick
 
 
 def load_data(paths, rng):
@@ -262,7 +265,7 @@ class Batch:
             m = s['meta']; tr = self.trk[j]
             for t in range(c0, min(c1, self.lens[j])):
                 tr.feat(m['t'][t], S[j, t - c0])
-                if HGUARD > 0 and tr.lact:
+                if HGUARD > 0 and tr.lact and int(s['type'][t]) in HGUARD_TY:
                     tc = m['t'][t]
                     msk = np.zeros(NB, bool)
                     for end, hx in tr.lact:
@@ -353,6 +356,8 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
             tc = [bt.ss[j]['meta']['t'][t] if t < bt.lens[j] else -1e9 for j in range(B)]
             for j in range(B):
                 if t >= bt.lens[j]:
+                    continue
+                if int(bt.R[j, t, 3]) > 0 or int(bt.R[j, t, 4]) > 0:   # flick/drag 不管
                     continue
                 for end, hx in bt.trk[j].lact:
                     if end > tc[j]:
