@@ -18,6 +18,7 @@
 推理：m = load_ckpt(ARNet2(), 'arnet2_xx.pt'); bins, sid = free_run(m, notes, sid=None)
 """
 import os
+import json
 import glob
 import time
 import random
@@ -256,12 +257,21 @@ class Batch:
     def bulk_state(self, c0, c1):
         """teacher-forcing 段特征：[c0,c1) 各音按真值序列推进 tracker → (B, c1-c0, KSTATE)"""
         S = np.zeros((self.B, c1 - c0, KSTATE), np.float32)
+        blk = np.zeros((self.B, c1 - c0, NB), bool)
         for j, s in enumerate(self.ss):
             m = s['meta']; tr = self.trk[j]
             for t in range(c0, min(c1, self.lens[j])):
                 tr.feat(m['t'][t], S[j, t - c0])
-                tr.push(int(s['y'][t]), m['t'][t], m['nb'][t], m['hold'][t], m['end'][t], m['size'][t])
-        return torch.from_numpy(S)
+                if HGUARD > 0 and tr.lact:
+                    tc = m['t'][t]
+                    msk = np.zeros(NB, bool)
+                    for end, hx in tr.lact:
+                        if end > tc:
+                            msk |= (GXT.numpy() - hx).__abs__() < HGUARD
+                    if msk.any() and not msk.all():
+                        blk[j, t - c0] = msk
+                tr.push(int(s['y'][t]), m['t'][t], m['nb'][t], m['hold'][t], m['end'][t], m['size'][t], bool(m['long'][t]))
+        return torch.from_numpy(S), torch.from_numpy(blk)
 
 
 # ---------- 模型 ----------
@@ -329,7 +339,7 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
     B = bt.B
     ys = [NB] * B
     fed = torch.full((B, t1 - t0), NB, dtype=torch.long)
-    L = []; P = []
+    L = []; P = []; TB = []
     for t in range(t0, t1):
         S = np.zeros((B, KSTATE), np.float32)
         for j in range(B):
@@ -340,13 +350,17 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
         if HGUARD > 0:
             # 长条避让：和训练/推理共用这一步，模型在剩下的格里挑
             blocked = torch.zeros_like(logits[:, 0], dtype=torch.bool)
+            tc = [bt.ss[j]['meta']['t'][t] if t < bt.lens[j] else -1e9 for j in range(B)]
             for j in range(B):
                 if t >= bt.lens[j]:
                     continue
-                for _, hx in bt.trk[j].lact:
-                    blocked[j] |= (GXT - hx).abs() < HGUARD
+                for end, hx in bt.trk[j].lact:
+                    if end > tc[j]:
+                        blocked[j] |= (GXT - hx).abs() < HGUARD
+            blocked = blocked & ~blocked.all(dim=1, keepdim=True)   # 全封就整行放开，别退化成均匀随机
             if blocked.any():
                 logits = torch.where(blocked.unsqueeze(1), torch.full_like(logits, -30.0), logits)
+                TB.append(blocked.gather(1, bt.Y[:, t, None].clamp(0, NB - 1)).float())
         l, p = pos_loss(logits, pb[:, None], bt.R[:, t, 7] > 0, bt.Y[:, t, None], ls, shape)
         L.append(l[:, 0]); P.append(p[:, 0])
         with torch.no_grad():
@@ -358,7 +372,11 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
             y = int(samp[j]) if t < cut[j] else int(bt.yn[j, t])
             bt.trk[j].push(y, m['t'][t], m['nb'][t], m['hold'][t], m['end'][t], m['size'][t], bool(m['long'][t]))
             ys[j] = y; fed[j, t - t0] = y
-    return torch.stack(L, 1), torch.stack(P, 1), st_h, fed
+    if TB:
+        tgt_blk = torch.stack(TB, 1)
+    else:
+        tgt_blk = torch.zeros((B, t1 - t0), dtype=torch.float32)
+    return torch.stack(L, 1), torch.stack(P, 1), st_h, fed, tgt_blk
 
 
 def make_batches(songs, idx, bs, rng):
@@ -380,15 +398,21 @@ def train_batch(model, opt, bt, cut):
         c1 = min(bt.n, c0 + CHUNK)
         k = max(0, min(c1, max(cut)) - c0)        # 这块里还有歌在自采样的步数，这些只能逐步走
         L = []; P = []
+        tbk = torch.zeros((bt.B, c1 - c0), dtype=torch.float32)
         if k > 0:
-            nll, pen, st, _ = step_chunk(model, bt, c0, c0 + k, st, cut, LS, True)
+            nll, pen, st, _, tbk = step_chunk(model, bt, c0, c0 + k, st, cut, LS, True)
             L.append(nll); P.append(pen)
         if c1 - c0 > k:
             a = c0 + k
-            logits, st = model(torch.cat([bt.R[:, a:c1], bt.bulk_state(a, c1)], -1), bt.PB[:, a:c1], st, bt.sid)
+            bs_feat, blk = bt.bulk_state(a, c1)
+            logits, st = model(torch.cat([bt.R[:, a:c1], bs_feat], -1), bt.PB[:, a:c1], st, bt.sid)
+            if blk.any():
+                logits = torch.where(blk, torch.full_like(logits, -30.0), logits)
+            tbk = torch.cat([torch.zeros((bt.B, k), dtype=torch.float32),
+                             blk.gather(2, bt.Y[:, a:c1, None].clamp(0, NB - 1)).squeeze(2).float()], 1)
             nll, pen = pos_loss(logits, bt.PB[:, a:c1], bt.R[:, a:c1, 7] > 0, bt.Y[:, a:c1], LS, True)
             L.append(nll); P.append(pen)
-        M = bt.M[:, c0:c1]
+        M = bt.M[:, c0:c1] * (1.0 - tbk) if HGUARD > 0 else bt.M[:, c0:c1]
         if float(M.sum()) > 0:
             loss = ((torch.cat(L, 1) + torch.cat(P, 1)) * M).sum() / M.sum()
             opt.zero_grad(); loss.backward()
@@ -412,7 +436,10 @@ def evaluate(model, songs, idx, bs=32):
         st = None
         for c0 in range(0, bt.n, CHUNK):
             c1 = min(bt.n, c0 + CHUNK)
-            logits, st = model(torch.cat([bt.R[:, c0:c1], bt.bulk_state(c0, c1)], -1), bt.PB[:, c0:c1], st, bt.sid)
+            bs_feat, blk = bt.bulk_state(c0, c1)
+            logits, st = model(torch.cat([bt.R[:, c0:c1], bs_feat], -1), bt.PB[:, c0:c1], st, bt.sid)
+            if blk.any():
+                logits = torch.where(blk, torch.full_like(logits, -30.0), logits)
             lg = logits.transpose(1, 2)
             M = bt.M[:, c0:c1]
             s1 += float((F.cross_entropy(lg, bt.Y[:, c0:c1], reduction='none') * M).sum())
@@ -431,7 +458,7 @@ def freerun_ce(model, songs, idx, seed=0):
     """自回归 CE：让模型逐音吃自己的采样走完整曲，再量真值的 CE。这是 scheduled sampling 想改善的那个数。"""
     model.eval()
     bt = Batch(songs, list(idx))
-    nll, _, _, _ = step_chunk(model, bt, 0, bt.n, None, [1 << 30] * bt.B, gen=torch.Generator().manual_seed(seed))
+    nll, _, _, _, _ = step_chunk(model, bt, 0, bt.n, None, [1 << 30] * bt.B, gen=torch.Generator().manual_seed(seed))
     return float((nll * bt.M).sum() / bt.M.sum())
 
 
@@ -443,7 +470,7 @@ def free_run(model, notes, sid=None, temp=1.0, seed=0):
     if sid is None:
         sid = random.randrange(NSTY)
     bt = Batch([make_song(sorted(notes, key=lambda z: z['t']), sid)], [0])
-    _, _, _, fed = step_chunk(model, bt, 0, bt.n, None, [1 << 30], gen=torch.Generator().manual_seed(seed), temp=temp)
+    _, _, _, fed, _ = step_chunk(model, bt, 0, bt.n, None, [1 << 30], gen=torch.Generator().manual_seed(seed), temp=temp)
     return [int(v) for v in fed[0, :bt.lens[0]]], int(sid)
 
 
