@@ -280,7 +280,7 @@ class Batch:
                     for end, hx in tr.lact:
                         if end > tc:
                             msk |= (GXT.numpy() - hx).__abs__() < HGUARD
-                if TT_ON and t > 0 and int(s['type'][t]) == 1 and int(s['type'][t - 1]) == 1:
+                if TT_ON and t > 0 and int(m['nb'][t]) <= 0 and int(s['type'][t]) == 1 and int(s['type'][t - 1]) == 1:
                     msk |= np.abs(GXT.numpy() - GXT[int(s['y'][t - 1])].item()) < TT_GAP
                 if msk.any() and not msk.all():
                     blk[j, t - c0] = msk
@@ -313,16 +313,19 @@ def save_ckpt(model, path):
     sd = {k: v.detach().cpu() for k, v in model.state_dict().items()}
     sd['NB'] = NB; sd['FEATVER'] = FEATVER       # meta：推理端据此识别格子数和特征布局
     sd['HGUARD'] = HGUARD; sd['HLONG'] = HLONG   # 训练时的长条口径必须跟着权重走
+    sd['TT_GAP'] = TT_GAP; sd['TT_ON'] = TT_ON  # Tap→Tap 间距同理，别让推理端靠默认值碰巧一致
     torch.save(sd, path)
 
 
 def load_ckpt(model, path):
-    global HGUARD, HLONG
+    global HGUARD, HLONG, TT_GAP, TT_ON
     sd = torch.load(path, map_location='cpu')
     own = model.state_dict()
     if sd.get('HGUARD') is not None:
         HGUARD = float(sd['HGUARD']); HLONG = float(sd.get('HLONG', HLONG))
-    extra = set(sd) - set(own) - {'HGUARD', 'HLONG'}     # 旧权重没有长条口径，允许缺
+    if sd.get('TT_GAP') is not None:
+        TT_GAP = float(sd['TT_GAP']); TT_ON = int(sd.get('TT_ON', TT_ON))
+    extra = set(sd) - set(own) - {'HGUARD', 'HLONG', 'TT_GAP', 'TT_ON'}     # 旧权重没有长条口径，允许缺
     if sd.get('NB') != NB or sd.get('FEATVER') != FEATVER or extra != {'NB', 'FEATVER'} or set(own) - set(sd):
         raise SystemExit('权重 %s 与当前代码不匹配：NB=%s FEATVER=%s（代码是 %d / %d）' % (
             path, sd.get('NB'), sd.get('FEATVER'), NB, FEATVER))
@@ -378,8 +381,9 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
                 for end, hx in bt.trk[j].lact:
                     if end > tc[j]:
                         blocked[j] |= (GXT - hx).abs() < HGUARD
-                if TT_ON and pb[j].item() != NB and int(bt.ss[j]['type'][t]) == 1 \
-                        and bt.trk[j].tp == 1:       # Tap 接在上一个 Tap 后面
+                if TT_ON and pb[j].item() != NB and float(bt.R[j, t, 7]) <= 0 \
+                        and int(bt.ss[j]['type'][t]) == 1 \
+                        and bt.trk[j].tp == 1:       # 跨拍、Tap 接在上一个 Tap 后面
                     blocked[j] |= (GXT - GXT[pb[j]]).abs() < TT_GAP
             blocked = blocked & ~blocked.all(dim=1, keepdim=True)   # 全封就整行放开，别退化成均匀随机
             if blocked.any():
@@ -423,7 +427,7 @@ def train_batch(model, opt, bt, cut):
         c1 = min(bt.n, c0 + CHUNK)
         k = max(0, min(c1, max(cut)) - c0)        # 这块里还有歌在自采样的步数，这些只能逐步走
         L = []; P = []
-        tbk = torch.zeros((bt.B, c1 - c0), dtype=torch.float32)
+        tbk = torch.zeros((bt.B, 0), dtype=torch.float32)   # k=0 时保持空，k>0 时由 step_chunk 填
         if k > 0:
             nll, pen, st, _, tbk = step_chunk(model, bt, c0, c0 + k, st, cut, LS, True)
             L.append(nll); P.append(pen)
@@ -433,13 +437,13 @@ def train_batch(model, opt, bt, cut):
             logits, st = model(torch.cat([bt.R[:, a:c1], bs_feat], -1), bt.PB[:, a:c1], st, bt.sid)
             if blk.any():
                 logits = torch.where(blk, torch.full_like(logits, -30.0), logits)
-            tbk = torch.cat([torch.zeros((bt.B, k), dtype=torch.float32),
+            tbk = torch.cat([tbk,                                  # 前 k 步是 step_chunk 自己算的，别拿 zeros 盖掉
                              blk.gather(2, bt.Y[:, a:c1, None].clamp(0, NB - 1)).squeeze(2).float()], 1)
             nll, pen = pos_loss(logits, bt.PB[:, a:c1], bt.R[:, a:c1, 7] > 0, bt.Y[:, a:c1], LS, True)
             L.append(nll); P.append(pen)
         Mc = bt.M[:, c0:c1].clone()
         if HGUARD > 0 or TT_ON:
-            assert tbk.dim() == 2, 'tbk 维度 %s' % (tbk.shape,)
+            assert tbk.dim() == 2 and tuple(tbk.shape) == (bt.B, c1 - c0), 'tbk 形状 %s 应为 %s' % (tbk.shape, (bt.B, c1 - c0))
             n2 = min(Mc.shape[1], tbk.shape[1])
             if n2 > 0:
                 Mc[:, :n2] = Mc[:, :n2] * (1.0 - tbk[:, :n2])
@@ -472,7 +476,10 @@ def evaluate(model, songs, idx, bs=32):
             if blk.any():
                 logits = torch.where(blk, torch.full_like(logits, -30.0), logits)
             lg = logits.transpose(1, 2)
-            M = bt.M[:, c0:c1]
+            M = bt.M[:, c0:c1].clone()
+            if HGUARD > 0 or TT_ON:
+                tb = blk.gather(2, bt.Y[:, c0:c1, None].clamp(0, NB - 1)).squeeze(2).float()
+                M = M * (1.0 - tb)                      # 目标落在被封格的步不算，和训练同口径
             s1 += float((F.cross_entropy(lg, bt.Y[:, c0:c1], reduction='none') * M).sum())
             s2 += float((F.cross_entropy(lg, bt.Y[:, c0:c1], reduction='none', label_smoothing=LS) * M).sum())
             n += float(M.sum())
@@ -489,8 +496,9 @@ def freerun_ce(model, songs, idx, seed=0):
     """自回归 CE：让模型逐音吃自己的采样走完整曲，再量真值的 CE。这是 scheduled sampling 想改善的那个数。"""
     model.eval()
     bt = Batch(songs, list(idx))
-    nll, _, _, _, _ = step_chunk(model, bt, 0, bt.n, None, [1 << 30] * bt.B, gen=torch.Generator().manual_seed(seed))
-    return float((nll * bt.M).sum() / bt.M.sum())
+    nll, _, _, _, tbk = step_chunk(model, bt, 0, bt.n, None, [1 << 30] * bt.B, gen=torch.Generator().manual_seed(seed))
+    M = bt.M * (1.0 - tbk)
+    return float((nll * M).sum() / M.sum())
 
 
 @torch.no_grad()
