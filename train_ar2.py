@@ -67,7 +67,12 @@ LS = float(os.environ.get('LS', '0.03'))             # label smoothing（沿用�
 CLIP = float(os.environ.get('CLIP', '1.0'))
 MAXLEN = int(os.environ.get('MAXLEN', '4096'))       # 单曲最长音数，超过的不练
 SS_FRAC = float(os.environ.get('SS_FRAC', '0.2'))    # 最后这么多比例的 epoch 做 scheduled sampling
-SS_LO, SS_HI = 0.1, 0.3                              # scheduled sampling 的前缀长度占整曲比例
+SS_LO, SS_HI = 0.1, 0.3
+SSP = float(os.environ.get('SSP', '0.0'))    # 逐音概率：这一整首全程都用自己采样（模拟推理）
+# 长条避让：只治「超长 hold」。短 hold 是节奏的一部分，真谱本来就会压在上面；
+# 但超过 HLONG 秒的长条会在屏幕上拉成一整条，note 压进去观感直接毁
+HGUARD = float(os.environ.get('HGUARD', '0.0'))   # 距长条中心 <HGUARD 的格直接禁；0=关
+HLONG = float(os.environ.get('HLONG', '2.0'))     # 超过这么多秒才算长条                              # scheduled sampling 的前缀长度占整曲比例
 # 塑形罚：沿用 train_ar 默认开着的那两条（跨拍半叠禁带、同拍最小间距），单位是坐标所以与格子数无关
 BANW = float(os.environ.get('BANW', '2.0'))
 GAPLO = float(os.environ.get('GAPLO', '20.0'))
@@ -125,6 +130,7 @@ def song_meta(ns):
         'hold': (ty == 2) & (du > 0.5),
         'end': t + du,
         'size': np.array([float(z.get('size', 1.0) or 1.0) for z in ns], np.float32),
+        'long': (ty == 2) & (du > HLONG),          # 只有这种超长条才需要避让
     }
 
 
@@ -140,10 +146,12 @@ class SegState:
         self.h32 = deque(maxlen=32); self.c32 = np.zeros(NB, np.float32)
         self.h8 = deque(maxlen=8); self.c8 = np.zeros(NB, np.float32)
         self.act = []                       # 还活着的长押 [(结束时间, x, size)]
+        self.lact = []                      # 还活着的「超长条」[(结束时间, x)]，只这几条要求避让
 
     def feat(self, tc, out):
         act = [a for a in self.act if a[0] > tc]
         self.act = act
+        self.lact = [a for a in self.lact if a[0] > tc]
         out[0] = self.dir
         out[1] = np.log1p(min(self.run, 16))
         out[2] = np.log1p(min(self.stand, 8))
@@ -159,7 +167,7 @@ class SegState:
             out[HOLD0] = (g2x(self.yp) if self.yp is not None else 0.0) / HALF
             out[HOLD0 + 1:HOLD0 + 4] = 0.0
 
-    def push(self, y, tc, nb, hold, end, size):
+    def push(self, y, tc, nb, hold, end, size, long=False):
         if self.yp is not None:
             if nb:                          # 跨拍的一步才算“走了一拍”，同拍多押不改变 run
                 d = (y > self.yp) - (y < self.yp)
@@ -178,6 +186,8 @@ class SegState:
         self.h8.append(y); self.c8[y] += 1.0
         if hold:
             self.act.append((float(end), g2x(y), float(size)))
+            if long:
+                self.lact.append((float(end), g2x(y)))
         self.yp = y
 
 
@@ -187,7 +197,7 @@ def state_feats(y, meta):
     st = SegState()
     for i in range(len(y)):
         st.feat(meta['t'][i], out[i])
-        st.push(int(y[i]), meta['t'][i], bool(meta['nb'][i]), bool(meta['hold'][i]), float(meta['end'][i]), float(meta['size'][i]))
+        st.push(int(y[i]), meta['t'][i], bool(meta['nb'][i]), bool(meta['hold'][i]), float(meta['end'][i]), float(meta['size'][i]), bool(meta['long'][i]))
     return out
 
 
@@ -327,6 +337,16 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
                 bt.trk[j].feat(bt.ss[j]['meta']['t'][t], S[j])
         pb = torch.tensor([ys[j] if t < cut[j] else bt.pbn[j, t] for j in range(B)], dtype=torch.long)
         logits, st_h = model(torch.cat([bt.R[:, t], torch.from_numpy(S)], -1).unsqueeze(1), pb[:, None], st_h, bt.sid)
+        if HGUARD > 0:
+            # 长条避让：和训练/推理共用这一步，模型在剩下的格里挑
+            blocked = torch.zeros_like(logits[:, 0], dtype=torch.bool)
+            for j in range(B):
+                if t >= bt.lens[j]:
+                    continue
+                for _, hx in bt.trk[j].lact:
+                    blocked[j] |= (GXT - hx).abs() < HGUARD
+            if blocked.any():
+                logits = torch.where(blocked.unsqueeze(1), torch.full_like(logits, -30.0), logits)
         l, p = pos_loss(logits, pb[:, None], bt.R[:, t, 7] > 0, bt.Y[:, t, None], ls, shape)
         L.append(l[:, 0]); P.append(p[:, 0])
         with torch.no_grad():
@@ -336,7 +356,7 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
                 continue
             m = bt.ss[j]['meta']
             y = int(samp[j]) if t < cut[j] else int(bt.yn[j, t])
-            bt.trk[j].push(y, m['t'][t], m['nb'][t], m['hold'][t], m['end'][t], m['size'][t])
+            bt.trk[j].push(y, m['t'][t], m['nb'][t], m['hold'][t], m['end'][t], m['size'][t], bool(m['long'][t]))
             ys[j] = y; fed[j, t - t0] = y
     return torch.stack(L, 1), torch.stack(P, 1), st_h, fed
 
@@ -497,8 +517,14 @@ def main():
         tot = 0.0; nb_ = 0
         for bi, bidx in enumerate(make_batches(songs, tridx, BS, rng)):
             bt = Batch(songs, bidx)
-            # scheduled sampling：每曲前缀 10~30%（整曲为单位随机抽）吃模型自己的采样
-            cut = [int(rng.uniform(SS_LO, SS_HI) * L) for L in bt.lens] if ep >= ss_start else [0] * bt.B
+            # scheduled sampling：每曲前缀占比随机。SS_ALL=1 时改成「逐音按概率 SSP 吃自己采样」，
+            # 因为推理时是整首 100% 自己走，只练开头几步等于没练
+            if ep >= ss_start and SSP > 0:
+                cut = [L if rng.random() < SSP else int(rng.uniform(SS_LO, SS_HI) * L) for L in bt.lens]
+            elif ep >= ss_start:
+                cut = [int(rng.uniform(SS_LO, SS_HI) * L) for L in bt.lens]
+            else:
+                cut = [0] * bt.B
             tot += train_batch(model, opt, bt, cut); nb_ += 1
             if bi % 10 == 0:
                 print('  ep%d %d/%d loss %.4f%s' % (ep, bi, len(tridx) // BS + 1, tot / nb_, '  [SS]' if ep >= ss_start else ''), flush=True)
