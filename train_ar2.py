@@ -75,7 +75,11 @@ SSP = float(os.environ.get('SSP', '0.0'))    # 逐音概率：这一整首全程
 HGUARD = float(os.environ.get('HGUARD', '0.0'))   # 距长条中心 <HGUARD 的格直接禁；0=关
 HLONG = float(os.environ.get('HLONG', '2.0'))     # 超过这么多秒才算长条
 # 只禁 Tap(1) 和 Hold(2) 压长条。Drag 顺着长条滑、Flick 划过都是谱师常用手法，放行
-HGUARD_TY = (1, 2)                              # scheduled sampling 的前缀长度占整曲比例
+HGUARD_TY = (1, 2)
+# Tap→Tap 不许挤在一起：两颗 Tap 的横向间距 <TT_GAP 直接禁。用户要的是观感，真谱里
+# 44.5% 的 Tap→Tap 本来就小于这个值，所以这些步同样从 loss 里剔掉（否则梯度反着推）
+TT_GAP = float(os.environ.get('TT_GAP', '270.0'))
+TT_ON = int(os.environ.get('TT_ON', '1'))         # 总开关
 # 塑形罚：沿用 train_ar 默认开着的那两条（跨拍半叠禁带、同拍最小间距），单位是坐标所以与格子数无关
 BANW = float(os.environ.get('BANW', '2.0'))
 GAPLO = float(os.environ.get('GAPLO', '20.0'))
@@ -134,6 +138,7 @@ def song_meta(ns):
         'end': t + du,
         'size': np.array([float(z.get('size', 1.0) or 1.0) for z in ns], np.float32),
         'long': (ty == 2) & (du > HLONG),          # 只有这种超长条才需要避让
+        'ty': ty,                                  # 原始类型，给 Tap→Tap 间距规则用
     }
 
 
@@ -143,6 +148,7 @@ class SegState:
 
     def __init__(self):
         self.yp = None                      # 上一音格位（还没有音时 None）
+        self.tp = 0                         # 上一音的类型（1Tap/2Hold/3Flick/4Drag）
         self.dir = 0                        # 当前 run 方向 -1/0/+1
         self.run = 0                        # 当前 run 已连续同向走了几拍
         self.stand = 0                      # 上一音所在格已连续落了几颗音
@@ -170,7 +176,7 @@ class SegState:
             out[HOLD0] = (g2x(self.yp) if self.yp is not None else 0.0) / HALF
             out[HOLD0 + 1:HOLD0 + 4] = 0.0
 
-    def push(self, y, tc, nb, hold, end, size, long=False):
+    def push(self, y, tc, nb, hold, end, size, long=False, ty=0):
         if self.yp is not None:
             if nb:                          # 跨拍的一步才算“走了一拍”，同拍多押不改变 run
                 d = (y > self.yp) - (y < self.yp)
@@ -192,6 +198,8 @@ class SegState:
             if long:
                 self.lact.append((float(end), g2x(y)))
         self.yp = y
+        if ty:
+            self.tp = int(ty)
 
 
 def state_feats(y, meta):
@@ -200,7 +208,7 @@ def state_feats(y, meta):
     st = SegState()
     for i in range(len(y)):
         st.feat(meta['t'][i], out[i])
-        st.push(int(y[i]), meta['t'][i], bool(meta['nb'][i]), bool(meta['hold'][i]), float(meta['end'][i]), float(meta['size'][i]), bool(meta['long'][i]))
+        st.push(int(y[i]), meta['t'][i], bool(meta['nb'][i]), bool(meta['hold'][i]), float(meta['end'][i]), float(meta['size'][i]), bool(meta['long'][i]), int(meta['ty'][i]))
     return out
 
 
@@ -266,15 +274,17 @@ class Batch:
             m = s['meta']; tr = self.trk[j]
             for t in range(c0, min(c1, self.lens[j])):
                 tr.feat(m['t'][t], S[j, t - c0])
+                tc = m['t'][t]
+                msk = np.zeros(NB, bool)
                 if HGUARD > 0 and tr.lact and int(s['type'][t]) in HGUARD_TY:
-                    tc = m['t'][t]
-                    msk = np.zeros(NB, bool)
                     for end, hx in tr.lact:
                         if end > tc:
                             msk |= (GXT.numpy() - hx).__abs__() < HGUARD
-                    if msk.any() and not msk.all():
-                        blk[j, t - c0] = msk
-                tr.push(int(s['y'][t]), m['t'][t], m['nb'][t], m['hold'][t], m['end'][t], m['size'][t], bool(m['long'][t]))
+                if TT_ON and t > 0 and int(s['type'][t]) == 1 and int(s['type'][t - 1]) == 1:
+                    msk |= np.abs(GXT.numpy() - GXT[int(s['y'][t - 1])].item()) < TT_GAP
+                if msk.any() and not msk.all():
+                    blk[j, t - c0] = msk
+                tr.push(int(s['y'][t]), m['t'][t], m['nb'][t], m['hold'][t], m['end'][t], m['size'][t], bool(m['long'][t]), int(s['type'][t]))
         return torch.from_numpy(S), torch.from_numpy(blk)
 
 
@@ -356,8 +366,8 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
                 bt.trk[j].feat(bt.ss[j]['meta']['t'][t], S[j])
         pb = torch.tensor([ys[j] if t < cut[j] else bt.pbn[j, t] for j in range(B)], dtype=torch.long)
         logits, st_h = model(torch.cat([bt.R[:, t], torch.from_numpy(S)], -1).unsqueeze(1), pb[:, None], st_h, bt.sid)
-        if HGUARD > 0:
-            # 长条避让：和训练/推理共用这一步，模型在剩下的格里挑
+        if HGUARD > 0 or TT_ON:
+            # 长条避让 + Tap→Tap 间距：和训练/推理共用这一步，模型在剩下的格里挑
             blocked = torch.zeros_like(logits[:, 0], dtype=torch.bool)
             tc = [bt.ss[j]['meta']['t'][t] if t < bt.lens[j] else -1e9 for j in range(B)]
             for j in range(B):
@@ -368,6 +378,9 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
                 for end, hx in bt.trk[j].lact:
                     if end > tc[j]:
                         blocked[j] |= (GXT - hx).abs() < HGUARD
+                if TT_ON and pb[j].item() != NB and int(bt.ss[j]['type'][t]) == 1 \
+                        and bt.trk[j].tp == 1:       # Tap 接在上一个 Tap 后面
+                    blocked[j] |= (GXT - GXT[pb[j]]).abs() < TT_GAP
             blocked = blocked & ~blocked.all(dim=1, keepdim=True)   # 全封就整行放开，别退化成均匀随机
             if blocked.any():
                 logits = torch.where(blocked.unsqueeze(1), torch.full_like(logits, -30.0), logits)
@@ -381,7 +394,7 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
                 continue
             m = bt.ss[j]['meta']
             y = int(samp[j]) if t < cut[j] else int(bt.yn[j, t])
-            bt.trk[j].push(y, m['t'][t], m['nb'][t], m['hold'][t], m['end'][t], m['size'][t], bool(m['long'][t]))
+            bt.trk[j].push(y, m['t'][t], m['nb'][t], m['hold'][t], m['end'][t], m['size'][t], bool(m['long'][t]), int(bt.ss[j]['type'][t]))
             ys[j] = y; fed[j, t - t0] = y
     bt.ys = list(ys)
     if TB:
@@ -425,7 +438,7 @@ def train_batch(model, opt, bt, cut):
             nll, pen = pos_loss(logits, bt.PB[:, a:c1], bt.R[:, a:c1, 7] > 0, bt.Y[:, a:c1], LS, True)
             L.append(nll); P.append(pen)
         Mc = bt.M[:, c0:c1].clone()
-        if HGUARD > 0:
+        if HGUARD > 0 or TT_ON:
             assert tbk.dim() == 2, 'tbk 维度 %s' % (tbk.shape,)
             n2 = min(Mc.shape[1], tbk.shape[1])
             if n2 > 0:
