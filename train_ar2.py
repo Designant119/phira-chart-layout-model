@@ -256,6 +256,7 @@ class Batch:
         self.pbn = self.PB.numpy()
         self.yn = self.Y.numpy()
         self.trk = [SegState() for _ in range(B)]
+        self.ys = None          # 上一块最后一个位置，用来接住块边界（否则会退回 BOS）
 
     def bulk_state(self, c0, c1):
         """teacher-forcing 段特征：[c0,c1) 各音按真值序列推进 tracker → (B, c1-c0, KSTATE)"""
@@ -301,13 +302,18 @@ class ARNet2(nn.Module):
 def save_ckpt(model, path):
     sd = {k: v.detach().cpu() for k, v in model.state_dict().items()}
     sd['NB'] = NB; sd['FEATVER'] = FEATVER       # meta：推理端据此识别格子数和特征布局
+    sd['HGUARD'] = HGUARD; sd['HLONG'] = HLONG   # 训练时的长条口径必须跟着权重走
     torch.save(sd, path)
 
 
 def load_ckpt(model, path):
+    global HGUARD, HLONG
     sd = torch.load(path, map_location='cpu')
     own = model.state_dict()
-    if sd.get('NB') != NB or sd.get('FEATVER') != FEATVER or set(sd) - set(own) != {'NB', 'FEATVER'} or set(own) - set(sd):
+    if sd.get('HGUARD') is not None:
+        HGUARD = float(sd['HGUARD']); HLONG = float(sd.get('HLONG', HLONG))
+    extra = set(sd) - set(own) - {'HGUARD', 'HLONG'}     # 旧权重没有长条口径，允许缺
+    if sd.get('NB') != NB or sd.get('FEATVER') != FEATVER or extra != {'NB', 'FEATVER'} or set(own) - set(sd):
         raise SystemExit('权重 %s 与当前代码不匹配：NB=%s FEATVER=%s（代码是 %d / %d）' % (
             path, sd.get('NB'), sd.get('FEATVER'), NB, FEATVER))
     model.load_state_dict({k: v for k, v in sd.items() if k in own})
@@ -340,7 +346,7 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
     段状态一律由 tracker 在线算（里面只有 t 之前的音）。cut 全取很大就是纯自回归生成。
     返回 (nll, pen, st_h, fed)；fed (B,t1-t0) 是每步实际吃进去的历史位置。"""
     B = bt.B
-    ys = [NB] * B
+    ys = list(bt.ys) if (t0 > 0 and bt.ys is not None) else [NB] * B
     fed = torch.full((B, t1 - t0), NB, dtype=torch.long)
     L = []; P = []; TB = []
     for t in range(t0, t1):
@@ -357,7 +363,7 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
             for j in range(B):
                 if t >= bt.lens[j]:
                     continue
-                if int(bt.R[j, t, 3]) > 0 or int(bt.R[j, t, 4]) > 0:   # flick/drag 不管
+                if int(bt.ss[j]['type'][t]) not in HGUARD_TY:   # 只禁 Tap/Hold，Drag/Flick 放行
                     continue
                 for end, hx in bt.trk[j].lact:
                     if end > tc[j]:
@@ -377,6 +383,7 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
             y = int(samp[j]) if t < cut[j] else int(bt.yn[j, t])
             bt.trk[j].push(y, m['t'][t], m['nb'][t], m['hold'][t], m['end'][t], m['size'][t], bool(m['long'][t]))
             ys[j] = y; fed[j, t - t0] = y
+    bt.ys = list(ys)
     if TB:
         tgt_blk = torch.stack(TB, 1)
     else:
