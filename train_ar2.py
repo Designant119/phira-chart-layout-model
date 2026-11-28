@@ -365,7 +365,7 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
             blocked = blocked & ~blocked.all(dim=1, keepdim=True)   # 全封就整行放开，别退化成均匀随机
             if blocked.any():
                 logits = torch.where(blocked.unsqueeze(1), torch.full_like(logits, -30.0), logits)
-                TB.append(blocked.gather(1, bt.Y[:, t, None].clamp(0, NB - 1)).float())
+            TB.append(blocked.gather(1, bt.Y[:, t, None].clamp(0, NB - 1)).float().squeeze(1))
         l, p = pos_loss(logits, pb[:, None], bt.R[:, t, 7] > 0, bt.Y[:, t, None], ls, shape)
         L.append(l[:, 0]); P.append(p[:, 0])
         with torch.no_grad():
@@ -417,7 +417,13 @@ def train_batch(model, opt, bt, cut):
                              blk.gather(2, bt.Y[:, a:c1, None].clamp(0, NB - 1)).squeeze(2).float()], 1)
             nll, pen = pos_loss(logits, bt.PB[:, a:c1], bt.R[:, a:c1, 7] > 0, bt.Y[:, a:c1], LS, True)
             L.append(nll); P.append(pen)
-        M = bt.M[:, c0:c1] * (1.0 - tbk) if HGUARD > 0 else bt.M[:, c0:c1]
+        Mc = bt.M[:, c0:c1].clone()
+        if HGUARD > 0:
+            assert tbk.dim() == 2, 'tbk 维度 %s' % (tbk.shape,)
+            n2 = min(Mc.shape[1], tbk.shape[1])
+            if n2 > 0:
+                Mc[:, :n2] = Mc[:, :n2] * (1.0 - tbk[:, :n2])
+        M = Mc
         if float(M.sum()) > 0:
             loss = ((torch.cat(L, 1) + torch.cat(P, 1)) * M).sum() / M.sum()
             opt.zero_grad(); loss.backward()
