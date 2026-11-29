@@ -422,7 +422,12 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
             for j in range(B):
                 if t >= bt.lens[j]:
                     continue
-                if int(bt.ss[j]['type'][t]) not in HGUARD_TY:   # 只禁 Tap/Hold，Drag/Flick 放行
+                if GN_ON and pb[j].item() != NB:
+                    # 全体音间距不分类型，Drag/Flick 也要拉开（不能放在类型门后面，否则会被 continue 跳过）
+                    gn2 = (GXT - GXT[pb[j]]).abs() < GN_GAP
+                    if gn2.any() and not bool((blocked[j] | gn2).all()):
+                        blocked[j] |= gn2
+                if int(bt.ss[j]['type'][t]) not in HGUARD_TY:   # 长条避让/TT/HH 只针对 Tap/Hold，Drag/Flick 放行
                     continue
                 gh = torch.zeros(NB, dtype=torch.bool, device=blocked.device)
                 for end, hx in bt.trk[j].lact:
@@ -437,10 +442,6 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
                     gt[pb[j]] = False                 # 原地重按放行
                     if gt.any() and not bool((blocked[j] | gt).all()):
                         blocked[j] |= gt
-                if GN_ON and pb[j].item() != NB:
-                    gn2 = (GXT - GXT[pb[j]]).abs() < GN_GAP
-                    if gn2.any() and not bool((blocked[j] | gn2).all()):
-                        blocked[j] |= gn2
                 if HH_ON and int(bt.ss[j]['type'][t]) == 2:
                     hv = [hx for e, hx in bt.trk[j].hact if e > tc[j] + 1e-3]   # 容差防 float32 误判接力长条
                     if hv:
