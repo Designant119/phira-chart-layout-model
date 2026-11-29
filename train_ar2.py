@@ -525,6 +525,8 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
         if pon is not None:
             l = l + pon[:, None]                                  # 软罚挂在 nll 上，照样按有效步加权
         L.append(l[:, 0]); P.append(p[:, 0])
+        with torch.no_grad():
+            samp = torch.multinomial(torch.softmax(logits[:, 0] / temp, -1), 1, generator=gen)[:, 0].tolist()
         for j in range(B):
             if t >= bt.lens[j]:
                 continue
