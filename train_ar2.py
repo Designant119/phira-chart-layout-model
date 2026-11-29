@@ -174,6 +174,7 @@ class SegState:
         self.act = []                       # 还活着的长押 [(结束时间, x, size)]
         self.lact = []                      # 还活着的「超长条」[(结束时间, x)]，只这几条要求避让
         self.hact = []                      # 还活着的所有 hold [(结束时间, x)]，给 Hold→Hold 不叠用
+        self.gx = []                        # 当前同拍组里已经摆下的格位，多押要整组避让
 
     def feat(self, tc, out):
         act = [a for a in self.act if a[0] > tc]
@@ -196,6 +197,10 @@ class SegState:
             out[HOLD0 + 1:HOLD0 + 4] = 0.0
 
     def push(self, y, tc, nb, hold, end, size, long=False, ty=0):
+        if nb:
+            self.gx = [y]                   # 跨拍：开新组
+        else:
+            self.gx.append(y)               # 同拍：接着这一组往下排
         if self.yp is not None:
             if nb:                          # 跨拍的一步才算“走了一拍”，同拍多押不改变 run
                 d = (y > self.yp) - (y < self.yp)
@@ -309,8 +314,10 @@ class Batch:
                     gt[int(s['y'][t - 1])] = False    # 原地重按放行：同一点连敲是节奏锚点，不是两颗挤
                     if gt.any() and not (msk | gt).all():
                         msk |= gt
-                if GN_ON and t > 0:
-                    gn = np.abs(GXT.numpy() - GXT[int(s['y'][t - 1])].item()) < GN_GAP
+                if GN_ON and tr.gx:                 # 同拍多押要跟整组已摆的每一颗都拉开，不能只让上一颗
+                    gn = np.zeros(NB, bool)
+                    for gx in tr.gx:
+                        gn |= np.abs(GXT.numpy() - GXT[gx].item()) < GN_GAP
                     if gn.any() and not (msk | gn).all():   # 相邻音不分类型，全都要拉开
                         msk |= gn
                 if HH_ON and int(s['type'][t]) == 2:
@@ -435,10 +442,13 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
             for j in range(B):
                 if t >= bt.lens[j]:
                     continue
-                if GN_ON and pb[j].item() != NB:
-                    # 全体音间距不分类型，Drag/Flick 也要拉开（不能放在类型门后面，否则会被 continue 跳过）
-                    gn2 = (GXT - GXT[pb[j]]).abs() < GN_GAP
-                    if gn2.any() and not bool((blocked[j] | gn2).all()):
+                if GN_ON:
+                    # 全体音间距不分类型，Drag/Flick 也要拉开（不能放在类型门后面，否则会被 continue 跳过）；
+                    # 同拍多押要跟整组已摆的每一颗都拉开
+                    gn2 = torch.zeros(NB, dtype=torch.bool, device=blocked.device)
+                    for gx in bt.trk[j].gx:
+                        gn2 |= (GXT - GXT[gx]).abs() < GN_GAP
+                    if bool(gn2.any()) and not bool((blocked[j] | gn2).all()):
                         blocked[j] |= gn2
                 if int(bt.ss[j]['type'][t]) not in HGUARD_TY:   # 长条避让/TT/HH 只针对 Tap/Hold，Drag/Flick 放行
                     continue
