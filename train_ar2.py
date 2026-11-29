@@ -464,7 +464,7 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
                     continue
                 if GN_ON:
                     if os.environ.get('GN_DBG') and t < 40:
-                        print('DBG t=%d ty=%d gx=%s pb=%s' % (t, int(bt.ss[j]['type'][t]), bt.trk[j].gx, pb[j].item()))
+                        print('DBG0 t=%d ty=%d gx=%s pb=%s' % (t, int(bt.ss[j]['type'][t]), bt.trk[j].gx, pb[j].item()))
                     # 全体音间距不分类型，Drag/Flick 也要拉开（不能放在类型门后面，否则会被 continue 跳过）；
                     # 同拍多押要跟整组已摆的每一颗都拉开
                     gn2 = torch.zeros(NB, dtype=torch.bool, device=blocked.device)
@@ -498,6 +498,10 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
                             hm = ~(ok & (dmin == dmin[ok].max()))           # 只放开被压得最少、且离最近一条最远的格
                         if not bool((blocked[j] | hm).all()):
                             blocked[j] |= hm
+            if os.environ.get('GN_DBG') and blocked.shape[-1] == NB and t < 40:
+                for j in range(B):
+                    if bt.trk[j].gx and t < 40:
+                        print('DBG1 t=%d j=%d gx=%s blocked=%s' % (t, j, bt.trk[j].gx, ''.join('1' if v else '0' for v in blocked[j].tolist())))
             if blocked.all(dim=1).any():               # 整组避让把格子封死了：每行只放开离整组最远的那一格
                 full = blocked.all(dim=1)
                 for j in range(B):
@@ -515,14 +519,12 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
                     pb_ = torch.softmax(logits[:, 0], -1)
                     pon = OP_W * (pb_ * blocked.float()).sum(-1)     # 禁区格概率总和 → 当惩罚
                 else:
-                    logits = torch.where(blocked.unsqueeze(1), torch.full_like(logits, -30.0), logits)
+                    logits = torch.where(blocked.unsqueeze(1), torch.full_like(logits, -1e9), logits)
             TB.append(blocked.gather(1, bt.Y[:, t, None].clamp(0, NB - 1)).float().squeeze(1))
         l, p = pos_loss(logits, pb[:, None], bt.R[:, t, 7] > 0, bt.Y[:, t, None], ls, shape)
         if pon is not None:
             l = l + pon[:, None]                                  # 软罚挂在 nll 上，照样按有效步加权
         L.append(l[:, 0]); P.append(p[:, 0])
-        with torch.no_grad():
-            samp = torch.multinomial(torch.softmax(logits[:, 0] / temp, -1), 1, generator=gen)[:, 0].tolist()
         for j in range(B):
             if t >= bt.lens[j]:
                 continue
@@ -571,7 +573,7 @@ def train_batch(model, opt, bt, cut):
                     pbk = torch.softmax(logits, -1)
                     pon = OP_W * (pbk * _blf(blk)).sum(-1)
                 else:
-                    logits = torch.where(blk, torch.full_like(logits, -30.0), logits)
+                    logits = torch.where(blk, torch.full_like(logits, -1e9), logits)
             tbk = torch.cat([tbk,                                  # 前 k 步是 step_chunk 自己算的，别拿 zeros 盖掉
                              blk.gather(2, bt.Y[:, a:c1, None].clamp(0, NB - 1)).squeeze(2).float()], 1)
             nll, pen = pos_loss(logits, bt.PB[:, a:c1], bt.R[:, a:c1, 7] > 0, bt.Y[:, a:c1], LS, True)
@@ -616,7 +618,7 @@ def evaluate(model, songs, idx, bs=32):
                     pbk = torch.softmax(logits, -1)
                     pon = OP_W * (pbk * _blf(blk)).sum(-1)
                 else:
-                    logits = torch.where(blk, torch.full_like(logits, -30.0), logits)
+                    logits = torch.where(blk, torch.full_like(logits, -1e9), logits)
             lg = logits.transpose(1, 2)
             M = bt.M[:, c0:c1].clone()
             if HGUARD > 0 or TT_ON or HH_ON or GN_ON:
