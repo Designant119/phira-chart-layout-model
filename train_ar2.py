@@ -336,8 +336,11 @@ class Batch:
                     gn = np.zeros(NB, bool)
                     for gx in tr.gx:
                         gn |= np.abs(GXT.numpy() - GXT[gx].item()) < GN_GAP
-                    if gn.any() and not (msk | gn).all():   # 相邻音不分类型，全都要拉开
-                        msk |= gn
+                    if gn.any():                       # 相邻音不分类型，全都要拉开
+                        if (msk | gn).all():             # 组太大全封：只放开离整组最远的那一格，别整张丢掉
+                            msk = np.ones(NB, bool); msk[_farthest_np(tr.gx)] = False
+                        else:
+                            msk |= gn
                 if HH_ON and int(s['type'][t]) == 2:
                     hv = [hx for e, hx in tr.hact if e > tc + 1e-3]   # 还活着的 hold（含短条）；容差防 float32 误判接力长条
                     if hv:
@@ -470,8 +473,12 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
                     gn2 = torch.zeros(NB, dtype=torch.bool, device=blocked.device)
                     for gx in bt.trk[j].gx:
                         gn2 |= (GXT - GXT[gx]).abs() < GN_GAP
-                    if bool(gn2.any()) and not bool((blocked[j] | gn2).all()):
-                        blocked[j] |= gn2
+                    if bool(gn2.any()):
+                        if bool((blocked[j] | gn2).all()):    # 全封：只放开离整组最远的那一格
+                            blocked[j] = True
+                            blocked[j, _farthest_t(bt.trk[j].gx)] = False
+                        else:
+                            blocked[j] |= gn2
                 if int(bt.ss[j]['type'][t]) not in HGUARD_TY:   # 长条避让/TT/HH 只针对 Tap/Hold，Drag/Flick 放行
                     continue
                 gh = torch.zeros(NB, dtype=torch.bool, device=blocked.device)
@@ -502,6 +509,11 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
                 for j in range(B):
                     if bt.trk[j].gx and t < 40:
                         print('DBG1 t=%d j=%d gx=%s blocked=%s' % (t, j, bt.trk[j].gx, ''.join('1' if v else '0' for v in blocked[j].tolist())))
+            if os.environ.get('GN_DBG') and t < 40:
+                for j in range(B):
+                    print('DBGX t=%d gx=%s gn2=%s blocked=%s' % (t, bt.trk[j].gx,
+                          ''.join('1' if v else '0' for v in gn2.tolist()) if 'gn2' in dir() else 'NA',
+                          ''.join('1' if v else '0' for v in blocked[j].tolist())))
             if blocked.all(dim=1).any():               # 整组避让把格子封死了：每行只放开离整组最远的那一格
                 full = blocked.all(dim=1)
                 for j in range(B):
