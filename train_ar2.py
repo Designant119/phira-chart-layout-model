@@ -294,6 +294,7 @@ class Batch:
                         msk |= gh
                 if TT_ON and t > 0 and int(m['nb'][t]) > 0 and int(s['type'][t]) == 1 and int(s['type'][t - 1]) == 1:
                     gt = np.abs(GXT.numpy() - GXT[int(s['y'][t - 1])].item()) < TT_GAP
+                    gt[int(s['y'][t - 1])] = False    # 原地重按放行：同一点连敲是节奏锚点，不是两颗挤
                     if gt.any() and not (msk | gt).all():
                         msk |= gt
                 if HH_ON and int(s['type'][t]) == 2:
@@ -420,6 +421,7 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
                         and int(bt.ss[j]['type'][t]) == 1 \
                         and bt.trk[j].tp == 1:       # 跨拍、Tap 接在上一个 Tap 后面
                     gt = (GXT - GXT[pb[j]]).abs() < TT_GAP
+                    gt[pb[j]] = False                 # 原地重按放行
                     if gt.any() and not bool((blocked[j] | gt).all()):
                         blocked[j] |= gt
                 if HH_ON and int(bt.ss[j]['type'][t]) == 2:
