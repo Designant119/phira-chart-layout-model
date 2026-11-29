@@ -92,6 +92,11 @@ GN_ON = int(os.environ.get('GN_ON', '1'))
 # 软惩罚：OP_W>0 时不再把禁区格 logits 打到 -30，改成在 loss 里按「禁区格概率总和」加罚，
 # 训练和推理都不硬封。模型自己学会躲，但允许它在万不得已时压线
 OP_W = float(os.environ.get('OP_W', '0.0'))
+
+
+def _blf(b):
+    """遮蔽表统一转 float：刺激里可能给 numpy 也可能给 Tensor。"""
+    return b.float() if isinstance(b, torch.Tensor) else torch.from_numpy(b).float()
 # 塑形罚：沿用 train_ar 默认开着的那两条（跨拍半叠禁带、同拍最小间距），单位是坐标所以与格子数无关
 BANW = float(os.environ.get('BANW', '2.0'))
 GAPLO = float(os.environ.get('GAPLO', '20.0'))
@@ -522,7 +527,7 @@ def train_batch(model, opt, bt, cut):
             if blk.any():
                 if OP_W > 0:
                     pbk = torch.softmax(logits, -1)
-                    pon = OP_W * (pbk * torch.from_numpy(blk).float()).sum(-1)
+                    pon = OP_W * (pbk * _blf(blk)).sum(-1)
                 else:
                     logits = torch.where(blk, torch.full_like(logits, -30.0), logits)
             tbk = torch.cat([tbk,                                  # 前 k 步是 step_chunk 自己算的，别拿 zeros 盖掉
@@ -567,7 +572,7 @@ def evaluate(model, songs, idx, bs=32):
             if blk.any():
                 if OP_W > 0:
                     pbk = torch.softmax(logits, -1)
-                    pon = OP_W * (pbk * torch.from_numpy(blk).float()).sum(-1)
+                    pon = OP_W * (pbk * _blf(blk)).sum(-1)
                 else:
                     logits = torch.where(blk, torch.full_like(logits, -30.0), logits)
             lg = logits.transpose(1, 2)
