@@ -33,6 +33,7 @@ import torch.nn.functional as F
 # ---------- 坐标 ----------
 NB = 27            # 27 格 × 50 = 1350，正好铺满 ±675
 HALF = 675.0
+NOTE_W = 100.0      # 真谱 size 全是 1.0，note/hold 固定 100px 宽：间距要按边缘算，不是中心点
 GRID = 50.0
 BINS = np.linspace(-HALF, HALF, NB + 1)   # 格 g = [BINS[g], BINS[g+1])，中心 g2x(g) = -650 + 50g
 
@@ -75,7 +76,7 @@ SSP = float(os.environ.get('SSP', '0.0'))    # 逐音概率：这一整首全程
 HGUARD = float(os.environ.get('HGUARD', '0.0'))   # 距长条中心 <HGUARD 的格直接禁；0=关
 HLONG = float(os.environ.get('HLONG', '2.0'))     # 超过这么多秒才算长条
 # 只禁 Tap(1) 和 Hold(2) 压长条。Drag 顺着长条滑、Flick 划过都是谱师常用手法，放行
-HGUARD_TY = (1, 2)
+HGUARD_TY = (1, 2, 3, 4)
 # Tap→Tap 不许挤在一起：两颗 Tap 的横向间距 <TT_GAP 直接禁。用户要的是观感，真谱里
 # 44.5% 的 Tap→Tap 本来就小于这个值，所以这些步同样从 loss 里剔掉（否则梯度反着推）
 TT_GAP = float(os.environ.get('TT_GAP', '270.0'))
@@ -324,18 +325,18 @@ class Batch:
                     gh = np.zeros(NB, bool)
                     for end, hx in tr.lact:
                         if end > tc + 1e-3:
-                            gh |= (GXT.numpy() - hx).__abs__() < HGUARD
+                            gh |= (GXT.numpy() - hx).__abs__() < HGUARD + NOTE_W
                     if gh.any() and not (msk | gh).all():   # 并进去会全封就整张不并，别把别的约束一起废掉
                         msk |= gh
                 if TT_ON and t > 0 and int(m['nb'][t]) > 0 and int(s['type'][t]) == 1 and int(s['type'][t - 1]) == 1:
-                    gt = np.abs(GXT.numpy() - GXT[int(s['y'][t - 1])].item()) < TT_GAP
+                    gt = np.abs(GXT.numpy() - GXT[int(s['y'][t - 1])].item()) < TT_GAP + NOTE_W
                     gt[int(s['y'][t - 1])] = False    # 原地重按放行：同一点连敲是节奏锚点，不是两颗挤
                     if gt.any() and not (msk | gt).all():
                         msk |= gt
                 if GN_ON and tr.gx:                 # 同拍多押要跟整组已摆的每一颗都拉开，不能只让上一颗
-                    gn = np.zeros(NB, bool)
+                    gn = (np.abs(GXT.numpy()) > HALF - NOTE_W / 2.0)   # 屏幕边界：note 边缘不许出界
                     for gx in tr.gx:
-                        gn |= np.abs(GXT.numpy() - GXT[gx].item()) < GN_GAP
+                        gn |= np.abs(GXT.numpy() - GXT[gx].item()) < GN_GAP + NOTE_W
                     if gn.any():                       # 相邻音不分类型，全都要拉开
                         if (msk | gn).all():             # 组太大全封：只放开离整组最远的那一格，别整张丢掉
                             msk = np.ones(NB, bool); msk[_farthest_np(tr.gx)] = False
@@ -344,7 +345,7 @@ class Batch:
                 if HH_ON and int(s['type'][t]) == 2:
                     hv = [hx for e, hx in tr.hact if e > tc + 1e-3]   # 还活着的 hold（含短条）；容差防 float32 误判接力长条
                     if hv:
-                        dm = np.stack([np.abs(GXT.numpy() - hx) for hx in hv], 0)   # (k,NB)
+                        dm = np.stack([np.abs(GXT.numpy() - hx) - NOTE_W for hx in hv], 0)   # (k,NB)
                         hm = (dm < HH_GAP).any(0)
                         if hm.all():                                   # 无可行格
                             cnt = (dm < HH_GAP).sum(0); dmin = dm.min(0)
@@ -470,9 +471,9 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
                         print('DBG0 t=%d ty=%d gx=%s pb=%s' % (t, int(bt.ss[j]['type'][t]), bt.trk[j].gx, pb[j].item()))
                     # 全体音间距不分类型，Drag/Flick 也要拉开（不能放在类型门后面，否则会被 continue 跳过）；
                     # 同拍多押要跟整组已摆的每一颗都拉开
-                    gn2 = torch.zeros(NB, dtype=torch.bool, device=blocked.device)
+                    gn2 = (GXT.abs() > HALF - NOTE_W / 2.0)            # 屏幕边界：note 边缘不许出界
                     for gx in bt.trk[j].gx:
-                        gn2 |= (GXT - GXT[gx]).abs() < GN_GAP
+                        gn2 |= (GXT - GXT[gx]).abs() < GN_GAP + NOTE_W
                     if bool(gn2.any()):
                         if bool((blocked[j] | gn2).all()):    # 全封：只放开离整组最远的那一格
                             blocked[j] = True
@@ -484,20 +485,20 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
                 gh = torch.zeros(NB, dtype=torch.bool, device=blocked.device)
                 for end, hx in bt.trk[j].lact:
                     if end > tc[j] + 1e-3:
-                        gh |= (GXT - hx).abs() < HGUARD
+                        gh |= (GXT - hx).abs() < HGUARD + NOTE_W
                 if gh.any() and not bool((blocked[j] | gh).all()):   # 并进去会全封就整张不并
                     blocked[j] |= gh
                 if TT_ON and pb[j].item() != NB and float(bt.R[j, t, 7]) <= 0 \
                         and int(bt.ss[j]['type'][t]) == 1 \
                         and bt.trk[j].tp == 1:       # 跨拍、Tap 接在上一个 Tap 后面
-                    gt = (GXT - GXT[pb[j]]).abs() < TT_GAP
+                    gt = (GXT - GXT[pb[j]]).abs() < TT_GAP + NOTE_W
                     gt[pb[j]] = False                 # 原地重按放行
                     if gt.any() and not bool((blocked[j] | gt).all()):
                         blocked[j] |= gt
                 if HH_ON and int(bt.ss[j]['type'][t]) == 2:
                     hv = [hx for e, hx in bt.trk[j].hact if e > tc[j] + 1e-3]   # 容差防 float32 误判接力长条
                     if hv:
-                        dm = torch.stack([(GXT - hx).abs() for hx in hv], 0)   # (k,NB)
+                        dm = torch.stack([(GXT - hx).abs() - NOTE_W for hx in hv], 0)   # (k,NB)
                         hm = (dm < HH_GAP).any(0)
                         if bool(hm.all()):                                 # 无可行格
                             cnt = (dm < HH_GAP).sum(0); dmin = dm.min(0).values
