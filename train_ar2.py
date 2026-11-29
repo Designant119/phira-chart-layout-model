@@ -89,6 +89,9 @@ HH_ON = int(os.environ.get('HH_ON', '1'))
 # 真谱里所有相邻音对 <270 占 38.2%，这一刀会剔掉近四成真值步，训练要接受这个代价
 GN_GAP = float(os.environ.get('GN_GAP', '270.0'))
 GN_ON = int(os.environ.get('GN_ON', '1'))
+# 软惩罚：OP_W>0 时不再把禁区格 logits 打到 -30，改成在 loss 里按「禁区格概率总和」加罚，
+# 训练和推理都不硬封。模型自己学会躲，但允许它在万不得已时压线
+OP_W = float(os.environ.get('OP_W', '0.0'))
 # 塑形罚：沿用 train_ar 默认开着的那两条（跨拍半叠禁带、同拍最小间距），单位是坐标所以与格子数无关
 BANW = float(os.environ.get('BANW', '2.0'))
 GAPLO = float(os.environ.get('GAPLO', '20.0'))
@@ -350,11 +353,12 @@ def save_ckpt(model, path):
     sd['TT_GAP'] = TT_GAP; sd['TT_ON'] = TT_ON  # Tap→Tap 间距同理，别让推理端靠默认值碰巧一致
     sd['HH_GAP'] = HH_GAP; sd['HH_ON'] = HH_ON  # Hold→Hold 不叠，口径跟权重走
     sd['GN_GAP'] = GN_GAP; sd['GN_ON'] = GN_ON  # 全体音间距，口径跟权重走
+    sd['OP_W'] = OP_W                           # 软罚权重，口径跟权重走
     torch.save(sd, path)
 
 
 def load_ckpt(model, path):
-    global HGUARD, HLONG, TT_GAP, TT_ON, HH_GAP, HH_ON, GN_GAP, GN_ON
+    global HGUARD, HLONG, TT_GAP, TT_ON, HH_GAP, HH_ON, GN_GAP, GN_ON, OP_W
     sd = torch.load(path, map_location='cpu')
     own = model.state_dict()
     if sd.get('HGUARD') is not None:
@@ -371,7 +375,11 @@ def load_ckpt(model, path):
         GN_GAP = float(sd['GN_GAP']); GN_ON = int(sd.get('GN_ON', GN_ON))
     else:
         GN_GAP, GN_ON = 0.0, 0
-    extra = set(sd) - set(own) - {'HGUARD', 'HLONG', 'TT_GAP', 'TT_ON', 'HH_GAP', 'HH_ON', 'GN_GAP', 'GN_ON'}     # 旧权重没有这些口径，允许缺
+    if sd.get('OP_W') is not None:
+        OP_W = float(sd['OP_W'])
+    else:
+        OP_W = 0.0                                # 老权重没软罚
+    extra = set(sd) - set(own) - {'HGUARD', 'HLONG', 'TT_GAP', 'TT_ON', 'HH_GAP', 'HH_ON', 'GN_GAP', 'GN_ON', 'OP_W'}     # 旧权重没有这些口径，允许缺
     if sd.get('NB') != NB or sd.get('FEATVER') != FEATVER or extra != {'NB', 'FEATVER'} or set(own) - set(sd):
         raise SystemExit('权重 %s 与当前代码不匹配：NB=%s FEATVER=%s（代码是 %d / %d）' % (
             path, sd.get('NB'), sd.get('FEATVER'), NB, FEATVER))
@@ -454,10 +462,17 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
                         if not bool((blocked[j] | hm).all()):
                             blocked[j] |= hm
             blocked = blocked & ~blocked.all(dim=1, keepdim=True)   # 全封就整行放开，别退化成均匀随机
+            pon = None
             if blocked.any():
-                logits = torch.where(blocked.unsqueeze(1), torch.full_like(logits, -30.0), logits)
+                if OP_W > 0:
+                    pb_ = torch.softmax(logits[:, 0], -1)
+                    pon = OP_W * (pb_ * blocked.float()).sum(-1)     # 禁区格概率总和 → 当惩罚
+                else:
+                    logits = torch.where(blocked.unsqueeze(1), torch.full_like(logits, -30.0), logits)
             TB.append(blocked.gather(1, bt.Y[:, t, None].clamp(0, NB - 1)).float().squeeze(1))
         l, p = pos_loss(logits, pb[:, None], bt.R[:, t, 7] > 0, bt.Y[:, t, None], ls, shape)
+        if pon is not None:
+            l = l + pon[:, None]                                  # 软罚挂在 nll 上，照样按有效步加权
         L.append(l[:, 0]); P.append(p[:, 0])
         with torch.no_grad():
             samp = torch.multinomial(torch.softmax(logits[:, 0] / temp, -1), 1, generator=gen)[:, 0].tolist()
@@ -503,11 +518,18 @@ def train_batch(model, opt, bt, cut):
             a = c0 + k
             bs_feat, blk = bt.bulk_state(a, c1)
             logits, st = model(torch.cat([bt.R[:, a:c1], bs_feat], -1), bt.PB[:, a:c1], st, bt.sid)
+            pon = None
             if blk.any():
-                logits = torch.where(blk, torch.full_like(logits, -30.0), logits)
+                if OP_W > 0:
+                    pbk = torch.softmax(logits, -1)
+                    pon = OP_W * (pbk * torch.from_numpy(blk).float()).sum(-1)
+                else:
+                    logits = torch.where(blk, torch.full_like(logits, -30.0), logits)
             tbk = torch.cat([tbk,                                  # 前 k 步是 step_chunk 自己算的，别拿 zeros 盖掉
                              blk.gather(2, bt.Y[:, a:c1, None].clamp(0, NB - 1)).squeeze(2).float()], 1)
             nll, pen = pos_loss(logits, bt.PB[:, a:c1], bt.R[:, a:c1, 7] > 0, bt.Y[:, a:c1], LS, True)
+            if pon is not None:
+                nll = nll + pon
             L.append(nll); P.append(pen)
         Mc = bt.M[:, c0:c1].clone()
         if HGUARD > 0 or TT_ON or HH_ON or GN_ON:
@@ -541,8 +563,13 @@ def evaluate(model, songs, idx, bs=32):
             c1 = min(bt.n, c0 + CHUNK)
             bs_feat, blk = bt.bulk_state(c0, c1)
             logits, st = model(torch.cat([bt.R[:, c0:c1], bs_feat], -1), bt.PB[:, c0:c1], st, bt.sid)
+            pon = None
             if blk.any():
-                logits = torch.where(blk, torch.full_like(logits, -30.0), logits)
+                if OP_W > 0:
+                    pbk = torch.softmax(logits, -1)
+                    pon = OP_W * (pbk * torch.from_numpy(blk).float()).sum(-1)
+                else:
+                    logits = torch.where(blk, torch.full_like(logits, -30.0), logits)
             lg = logits.transpose(1, 2)
             M = bt.M[:, c0:c1].clone()
             if HGUARD > 0 or TT_ON or HH_ON or GN_ON:
@@ -642,7 +669,7 @@ def main():
     if os.environ.get('RESUME') and os.path.exists(CKPT_OUT):
         load_ckpt(model, CKPT_OUT)
         # 老权重没存过这些键，load_ckpt 会把它们关掉；本轮显式传的环境变量要盖回去
-        global HGUARD, HLONG, TT_GAP, TT_ON, HH_GAP, HH_ON, GN_GAP, GN_ON
+        global HGUARD, HLONG, TT_GAP, TT_ON, HH_GAP, HH_ON, GN_GAP, GN_ON, OP_W, OP_W
         HGUARD = float(os.environ.get('HGUARD', HGUARD))
         HLONG = float(os.environ.get('HLONG', HLONG))
         TT_GAP = float(os.environ.get('TT_GAP', TT_GAP))
