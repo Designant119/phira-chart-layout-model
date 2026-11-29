@@ -519,7 +519,7 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
                     pb_ = torch.softmax(logits[:, 0], -1)
                     pon = OP_W * (pb_ * blocked.float()).sum(-1)     # 禁区格概率总和 → 当惩罚
                 else:
-                    logits = torch.where(blocked.unsqueeze(1), torch.full_like(logits, -1e9), logits)
+                    logits = torch.where(blocked.unsqueeze(1), torch.full_like(logits, -60.0), logits)
             TB.append(blocked.gather(1, bt.Y[:, t, None].clamp(0, NB - 1)).float().squeeze(1))
         l, p = pos_loss(logits, pb[:, None], bt.R[:, t, 7] > 0, bt.Y[:, t, None], ls, shape)
         if pon is not None:
@@ -575,7 +575,7 @@ def train_batch(model, opt, bt, cut):
                     pbk = torch.softmax(logits, -1)
                     pon = OP_W * (pbk * _blf(blk)).sum(-1)
                 else:
-                    logits = torch.where(blk, torch.full_like(logits, -1e9), logits)
+                    logits = torch.where(blk, torch.full_like(logits, -60.0), logits)
             tbk = torch.cat([tbk,                                  # 前 k 步是 step_chunk 自己算的，别拿 zeros 盖掉
                              blk.gather(2, bt.Y[:, a:c1, None].clamp(0, NB - 1)).squeeze(2).float()], 1)
             nll, pen = pos_loss(logits, bt.PB[:, a:c1], bt.R[:, a:c1, 7] > 0, bt.Y[:, a:c1], LS, True)
@@ -620,7 +620,7 @@ def evaluate(model, songs, idx, bs=32):
                     pbk = torch.softmax(logits, -1)
                     pon = OP_W * (pbk * _blf(blk)).sum(-1)
                 else:
-                    logits = torch.where(blk, torch.full_like(logits, -1e9), logits)
+                    logits = torch.where(blk, torch.full_like(logits, -60.0), logits)
             lg = logits.transpose(1, 2)
             M = bt.M[:, c0:c1].clone()
             if HGUARD > 0 or TT_ON or HH_ON or GN_ON:
