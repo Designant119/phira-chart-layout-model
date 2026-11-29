@@ -463,6 +463,8 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
                 if t >= bt.lens[j]:
                     continue
                 if GN_ON:
+                    if os.environ.get('GN_DBG') and t < 40:
+                        print('DBG t=%d ty=%d gx=%s pb=%s' % (t, int(bt.ss[j]['type'][t]), bt.trk[j].gx, pb[j].item()))
                     # 全体音间距不分类型，Drag/Flick 也要拉开（不能放在类型门后面，否则会被 continue 跳过）；
                     # 同拍多押要跟整组已摆的每一颗都拉开
                     gn2 = torch.zeros(NB, dtype=torch.bool, device=blocked.device)
