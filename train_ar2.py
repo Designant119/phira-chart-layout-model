@@ -80,6 +80,12 @@ HGUARD_TY = (1, 2)
 # 44.5% 的 Tap→Tap 本来就小于这个值，所以这些步同样从 loss 里剔掉（否则梯度反着推）
 TT_GAP = float(os.environ.get('TT_GAP', '270.0'))
 TT_ON = int(os.environ.get('TT_ON', '1'))         # 总开关
+# Hold→Hold 不许叠：上一条 hold 还没结束，新的 hold 不能落在它附近。
+# 真谱里时间重叠的两条 hold，间距 <180 只占 2.6%、<270 占 18.5%（并排双长条是常用手法），
+# 真谱重叠 hold 里 <180 只占 1.6%（几乎等于不存在），180~270 那档有 15.9% 是正常手法，
+# 所以取 180：画面上一眼看不出叠的，一律不许
+HH_GAP = float(os.environ.get('HH_GAP', '180.0'))
+HH_ON = int(os.environ.get('HH_ON', '1'))
 # 塑形罚：沿用 train_ar 默认开着的那两条（跨拍半叠禁带、同拍最小间距），单位是坐标所以与格子数无关
 BANW = float(os.environ.get('BANW', '2.0'))
 GAPLO = float(os.environ.get('GAPLO', '20.0'))
@@ -156,11 +162,13 @@ class SegState:
         self.h8 = deque(maxlen=8); self.c8 = np.zeros(NB, np.float32)
         self.act = []                       # 还活着的长押 [(结束时间, x, size)]
         self.lact = []                      # 还活着的「超长条」[(结束时间, x)]，只这几条要求避让
+        self.hact = []                      # 还活着的所有 hold [(结束时间, x)]，给 Hold→Hold 不叠用
 
     def feat(self, tc, out):
         act = [a for a in self.act if a[0] > tc]
         self.act = act
         self.lact = [a for a in self.lact if a[0] > tc]
+        self.hact = [a for a in self.hact if a[0] > tc]
         out[0] = self.dir
         out[1] = np.log1p(min(self.run, 16))
         out[2] = np.log1p(min(self.stand, 8))
@@ -197,6 +205,8 @@ class SegState:
             self.act.append((float(end), g2x(y), float(size)))
             if long:
                 self.lact.append((float(end), g2x(y)))
+        if int(ty) == 2 and float(end) - float(tc) > 0.05:   # 短 hold 也算，不然叠起来照样难看
+            self.hact.append((float(end), g2x(y)))
         self.yp = y
         if ty:
             self.tp = int(ty)
@@ -282,6 +292,15 @@ class Batch:
                             msk |= (GXT.numpy() - hx).__abs__() < HGUARD
                 if TT_ON and t > 0 and int(m['nb'][t]) > 0 and int(s['type'][t]) == 1 and int(s['type'][t - 1]) == 1:
                     msk |= np.abs(GXT.numpy() - GXT[int(s['y'][t - 1])].item()) < TT_GAP
+                if HH_ON and int(s['type'][t]) == 2:
+                    hv = [hx for e, hx in tr.hact if e > tc]   # 还活着的 hold（含短条）
+                    if hv:
+                        hm = np.zeros(NB, dtype=bool)
+                        for hx in hv:
+                            hm |= np.abs(GXT.numpy() - hx) < HH_GAP
+                        if hm.all():
+                            hm = np.abs(GXT.numpy() - hv[-1]) < HH_GAP   # 连成一片时只死守最近那条
+                        msk |= hm
                 if msk.any() and not msk.all():
                     blk[j, t - c0] = msk
                 tr.push(int(s['y'][t]), m['t'][t], m['nb'][t], m['hold'][t], m['end'][t], m['size'][t], bool(m['long'][t]), int(s['type'][t]))
@@ -314,18 +333,21 @@ def save_ckpt(model, path):
     sd['NB'] = NB; sd['FEATVER'] = FEATVER       # meta：推理端据此识别格子数和特征布局
     sd['HGUARD'] = HGUARD; sd['HLONG'] = HLONG   # 训练时的长条口径必须跟着权重走
     sd['TT_GAP'] = TT_GAP; sd['TT_ON'] = TT_ON  # Tap→Tap 间距同理，别让推理端靠默认值碰巧一致
+    sd['HH_GAP'] = HH_GAP; sd['HH_ON'] = HH_ON  # Hold→Hold 不叠，口径跟权重走
     torch.save(sd, path)
 
 
 def load_ckpt(model, path):
-    global HGUARD, HLONG, TT_GAP, TT_ON
+    global HGUARD, HLONG, TT_GAP, TT_ON, HH_GAP, HH_ON
     sd = torch.load(path, map_location='cpu')
     own = model.state_dict()
     if sd.get('HGUARD') is not None:
         HGUARD = float(sd['HGUARD']); HLONG = float(sd.get('HLONG', HLONG))
     if sd.get('TT_GAP') is not None:
         TT_GAP = float(sd['TT_GAP']); TT_ON = int(sd.get('TT_ON', TT_ON))
-    extra = set(sd) - set(own) - {'HGUARD', 'HLONG', 'TT_GAP', 'TT_ON'}     # 旧权重没有长条口径，允许缺
+    if sd.get('HH_GAP') is not None:
+        HH_GAP = float(sd['HH_GAP']); HH_ON = int(sd.get('HH_ON', HH_ON))
+    extra = set(sd) - set(own) - {'HGUARD', 'HLONG', 'TT_GAP', 'TT_ON', 'HH_GAP', 'HH_ON'}     # 旧权重没有这些口径，允许缺
     if sd.get('NB') != NB or sd.get('FEATVER') != FEATVER or extra != {'NB', 'FEATVER'} or set(own) - set(sd):
         raise SystemExit('权重 %s 与当前代码不匹配：NB=%s FEATVER=%s（代码是 %d / %d）' % (
             path, sd.get('NB'), sd.get('FEATVER'), NB, FEATVER))
@@ -369,7 +391,7 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
                 bt.trk[j].feat(bt.ss[j]['meta']['t'][t], S[j])
         pb = torch.tensor([ys[j] if t < cut[j] else bt.pbn[j, t] for j in range(B)], dtype=torch.long)
         logits, st_h = model(torch.cat([bt.R[:, t], torch.from_numpy(S)], -1).unsqueeze(1), pb[:, None], st_h, bt.sid)
-        if HGUARD > 0 or TT_ON:
+        if HGUARD > 0 or TT_ON or HH_ON:
             # 长条避让 + Tap→Tap 间距：和训练/推理共用这一步，模型在剩下的格里挑
             blocked = torch.zeros_like(logits[:, 0], dtype=torch.bool)
             tc = [bt.ss[j]['meta']['t'][t] if t < bt.lens[j] else -1e9 for j in range(B)]
@@ -385,6 +407,17 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
                         and int(bt.ss[j]['type'][t]) == 1 \
                         and bt.trk[j].tp == 1:       # 跨拍、Tap 接在上一个 Tap 后面
                     blocked[j] |= (GXT - GXT[pb[j]]).abs() < TT_GAP
+                if HH_ON and int(bt.ss[j]['type'][t]) == 2:
+                    hv = [hx for e, hx in bt.trk[j].hact if e > tc[j]]   # 还活着的 hold（含短条）
+                    if hv:
+                        hm = torch.zeros(NB, dtype=torch.bool, device=blocked.device)
+                        for hx in hv:
+                            hm |= (GXT - hx).abs() < HH_GAP
+                        if hm.all():
+                            # 多条 hold 同时活着时禁区会连成一片；这时只死守最近那一条，
+                            # 保证新 hold 至少不和它叠，而不是整行放开随便落
+                            hm = (GXT - hv[-1]).abs() < HH_GAP
+                        blocked[j] |= hm
             blocked = blocked & ~blocked.all(dim=1, keepdim=True)   # 全封就整行放开，别退化成均匀随机
             if blocked.any():
                 logits = torch.where(blocked.unsqueeze(1), torch.full_like(logits, -30.0), logits)
@@ -442,7 +475,7 @@ def train_batch(model, opt, bt, cut):
             nll, pen = pos_loss(logits, bt.PB[:, a:c1], bt.R[:, a:c1, 7] > 0, bt.Y[:, a:c1], LS, True)
             L.append(nll); P.append(pen)
         Mc = bt.M[:, c0:c1].clone()
-        if HGUARD > 0 or TT_ON:
+        if HGUARD > 0 or TT_ON or HH_ON:
             assert tbk.dim() == 2 and tuple(tbk.shape) == (bt.B, c1 - c0), 'tbk 形状 %s 应为 %s' % (tbk.shape, (bt.B, c1 - c0))
             n2 = min(Mc.shape[1], tbk.shape[1])
             if n2 > 0:
@@ -477,7 +510,7 @@ def evaluate(model, songs, idx, bs=32):
                 logits = torch.where(blk, torch.full_like(logits, -30.0), logits)
             lg = logits.transpose(1, 2)
             M = bt.M[:, c0:c1].clone()
-            if HGUARD > 0 or TT_ON:
+            if HGUARD > 0 or TT_ON or HH_ON:
                 tb = blk.gather(2, bt.Y[:, c0:c1, None].clamp(0, NB - 1)).squeeze(2).float()
                 M = M * (1.0 - tb)                      # 目标落在被封格的步不算，和训练同口径
             s1 += float((F.cross_entropy(lg, bt.Y[:, c0:c1], reduction='none') * M).sum())
