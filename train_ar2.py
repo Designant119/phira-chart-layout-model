@@ -166,6 +166,14 @@ def song_meta(ns):
     ty = np.array([int(z.get('type', 1)) for z in ns], np.int64)
     du = np.array([float(z.get('dur', 0) or 0) for z in ns], np.float32)
     prev = np.diff(t, prepend=t[0] - 2.)
+    gsz = np.ones(n, np.int64)                 # 每颗音所在同拍组的音数（多押要整组规划）
+    i = 0
+    while i < n:
+        j = i
+        while j + 1 < n and t[j + 1] - t[i] < .005:
+            j += 1
+        gsz[i:j + 1] = j - i + 1
+        i = j + 1
     return {
         't': t,
         'nb': np.r_[False, prev[1:] >= .005],        # 是否开了新的一拍（同拍第二颗起 False）
@@ -173,6 +181,7 @@ def song_meta(ns):
         'end': t + du,
         'size': np.array([float(z.get('size', 1.0) or 1.0) for z in ns], np.float32),
         'long': (ty == 2) & (du > HLONG),          # 只有这种超长条才需要避让
+        'gsz': gsz,                                # 同拍组大小
         'ty': ty,                                  # 原始类型，给 Tap→Tap 间距规则用
     }
 
@@ -332,10 +341,17 @@ class Batch:
                     gt[int(s['y'][t - 1])] = False    # 原地重按放行：同一点连敲是节奏锚点，不是两颗挤
                     if gt.any() and not (msk | gt).all():
                         msk |= gt
-                if GN_ON and tr.gx:                 # 同拍多押要跟整组已摆的每一颗都拉开，不能只让上一颗
+                if GN_ON:                       # 同拍多押要跟整组已摆的每一颗都拉开，不能只让上一颗
                     gn = np.zeros(NB, bool)
                     for gx in tr.gx:
                         gn |= np.abs(GXT.numpy() - GXT[gx].item()) < GN_GAP
+                    k = int(m['gsz'][t]) if 'gsz' in m else 1
+                    if k > 1:                   # 组内从左往右依次铺，并给后面 (k-1-i) 颗留格位，避免最后无解
+                        g = int(np.ceil(GN_GAP / 50.0))
+                        i = len(tr.gx)
+                        lo = (max(tr.gx) + g) if tr.gx else 0
+                        hi = NB - 1 - (k - 1 - i) * g
+                        gn |= (np.arange(NB) < lo) | (np.arange(NB) > hi)
                     if gn.any() and not (msk | gn).all():   # 相邻音不分类型，全都要拉开
                         msk |= gn
                 if HH_ON and int(s['type'][t]) == 2:
@@ -463,13 +479,19 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
                 if t >= bt.lens[j]:
                     continue
                 if GN_ON:
-                    if os.environ.get('GN_DBG') and t < 40:
-                        print('DBG0 t=%d ty=%d gx=%s pb=%s' % (t, int(bt.ss[j]['type'][t]), bt.trk[j].gx, pb[j].item()))
                     # 全体音间距不分类型，Drag/Flick 也要拉开（不能放在类型门后面，否则会被 continue 跳过）；
                     # 同拍多押要跟整组已摆的每一颗都拉开
                     gn2 = torch.zeros(NB, dtype=torch.bool, device=blocked.device)
                     for gx in bt.trk[j].gx:
                         gn2 |= (GXT - GXT[gx]).abs() < GN_GAP
+                    k = int(bt.ss[j]['meta']['gsz'][t]) if t < bt.lens[j] else 1
+                    if k > 1:                   # 组内从左往右依次铺，并给后面几颗留格位
+                        g = int(np.ceil(GN_GAP / 50.0))
+                        i = len(bt.trk[j].gx)
+                        lo = (max(bt.trk[j].gx) + g) if bt.trk[j].gx else 0
+                        hi = NB - 1 - (k - 1 - i) * g
+                        ix = torch.arange(NB, device=blocked.device)
+                        gn2 |= (ix < lo) | (ix > hi)
                     if bool(gn2.any()) and not bool((blocked[j] | gn2).all()):
                         blocked[j] |= gn2
                 if int(bt.ss[j]['type'][t]) not in HGUARD_TY:   # 长条避让/TT/HH 只针对 Tap/Hold，Drag/Flick 放行
@@ -498,10 +520,12 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
                             hm = ~(ok & (dmin == dmin[ok].max()))           # 只放开被压得最少、且离最近一条最远的格
                         if not bool((blocked[j] | hm).all()):
                             blocked[j] |= hm
-            if os.environ.get('GN_DBG') and blocked.shape[-1] == NB and t < 40:
+            if os.environ.get('GN_DBG') and blocked.shape[-1] == NB and 274 < t < 282:
                 for j in range(B):
-                    if bt.trk[j].gx and t < 40:
+                    if bt.trk[j].gx and 274 < t < 282:
                         print('DBG1 t=%d j=%d gx=%s blocked=%s' % (t, j, bt.trk[j].gx, ''.join('1' if v else '0' for v in blocked[j].tolist())))
+            if os.environ.get('GN_DBG') and blocked.all(dim=1).any():
+                print('DBG_FULL t=%d' % t)
             if blocked.all(dim=1).any():               # 整组避让把格子封死了：每行只放开离整组最远的那一格
                 full = blocked.all(dim=1)
                 for j in range(B):
