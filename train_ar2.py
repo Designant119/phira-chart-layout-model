@@ -81,9 +81,8 @@ HGUARD_TY = (1, 2)
 TT_GAP = float(os.environ.get('TT_GAP', '270.0'))
 TT_ON = int(os.environ.get('TT_ON', '1'))         # 总开关
 # Hold→Hold 不许叠：上一条 hold 还没结束，新的 hold 不能落在它附近。
-# 真谱里时间重叠的两条 hold，间距 <180 只占 2.6%、<270 占 18.5%（并排双长条是常用手法），
-# 真谱重叠 hold 里 <180 只占 1.6%（几乎等于不存在），180~270 那档有 15.9% 是正常手法，
-# 所以取 180：画面上一眼看不出叠的，一律不许
+# 真谱（同判定线、时间重叠的 hold 对）：<180 占 4.3%、<270 占 33.4%，间距 0 占 1.1%；
+# 200-250 那档是「并排双长条」的常用手法。所以取 180：只剩真正贴在一起的才禁。
 HH_GAP = float(os.environ.get('HH_GAP', '180.0'))
 HH_ON = int(os.environ.get('HH_ON', '1'))
 # 塑形罚：沿用 train_ar 默认开着的那两条（跨拍半叠禁带、同拍最小间距），单位是坐标所以与格子数无关
@@ -168,7 +167,7 @@ class SegState:
         act = [a for a in self.act if a[0] > tc]
         self.act = act
         self.lact = [a for a in self.lact if a[0] > tc]
-        self.hact = [a for a in self.hact if a[0] > tc]
+        self.hact = [a for a in self.hact if a[0] > tc + 1e-3]   # 容差：接力长条首尾相接时别被当成还活着
         out[0] = self.dir
         out[1] = np.log1p(min(self.run, 16))
         out[2] = np.log1p(min(self.stand, 8))
@@ -293,13 +292,14 @@ class Batch:
                 if TT_ON and t > 0 and int(m['nb'][t]) > 0 and int(s['type'][t]) == 1 and int(s['type'][t - 1]) == 1:
                     msk |= np.abs(GXT.numpy() - GXT[int(s['y'][t - 1])].item()) < TT_GAP
                 if HH_ON and int(s['type'][t]) == 2:
-                    hv = [hx for e, hx in tr.hact if e > tc]   # 还活着的 hold（含短条）
+                    hv = [hx for e, hx in tr.hact if e > tc + 1e-3]   # 还活着的 hold（含短条）；容差防 float32 误判接力长条
                     if hv:
-                        hm = np.zeros(NB, dtype=bool)
-                        for hx in hv:
-                            hm |= np.abs(GXT.numpy() - hx) < HH_GAP
-                        if hm.all():
-                            hm = np.abs(GXT.numpy() - hv[-1]) < HH_GAP   # 连成一片时只死守最近那条
+                        dm = np.stack([np.abs(GXT.numpy() - hx) for hx in hv], 0)   # (k,NB)
+                        hm = (dm < HH_GAP).any(0)
+                        if hm.all():                                   # 无可行格
+                            cnt = (dm < HH_GAP).sum(0); dmin = dm.min(0)
+                            ok = cnt == cnt.min()
+                            hm = ~(ok & (dmin == dmin[ok].max()))       # 只放开被压得最少、且离最近一条最远的格
                         msk |= hm
                 if msk.any() and not msk.all():
                     blk[j, t - c0] = msk
@@ -345,8 +345,12 @@ def load_ckpt(model, path):
         HGUARD = float(sd['HGUARD']); HLONG = float(sd.get('HLONG', HLONG))
     if sd.get('TT_GAP') is not None:
         TT_GAP = float(sd['TT_GAP']); TT_ON = int(sd.get('TT_ON', TT_ON))
+    else:
+        TT_GAP, TT_ON = 0.0, 0            # 没存过 TT 口径 = 训练时没开，推理也不许偷偷开
     if sd.get('HH_GAP') is not None:
         HH_GAP = float(sd['HH_GAP']); HH_ON = int(sd.get('HH_ON', HH_ON))
+    else:
+        HH_GAP, HH_ON = 0.0, 0            # 同上：老权重不许被新约束打补丁
     extra = set(sd) - set(own) - {'HGUARD', 'HLONG', 'TT_GAP', 'TT_ON', 'HH_GAP', 'HH_ON'}     # 旧权重没有这些口径，允许缺
     if sd.get('NB') != NB or sd.get('FEATVER') != FEATVER or extra != {'NB', 'FEATVER'} or set(own) - set(sd):
         raise SystemExit('权重 %s 与当前代码不匹配：NB=%s FEATVER=%s（代码是 %d / %d）' % (
@@ -408,15 +412,14 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
                         and bt.trk[j].tp == 1:       # 跨拍、Tap 接在上一个 Tap 后面
                     blocked[j] |= (GXT - GXT[pb[j]]).abs() < TT_GAP
                 if HH_ON and int(bt.ss[j]['type'][t]) == 2:
-                    hv = [hx for e, hx in bt.trk[j].hact if e > tc[j]]   # 还活着的 hold（含短条）
+                    hv = [hx for e, hx in bt.trk[j].hact if e > tc[j] + 1e-3]   # 容差防 float32 误判接力长条
                     if hv:
-                        hm = torch.zeros(NB, dtype=torch.bool, device=blocked.device)
-                        for hx in hv:
-                            hm |= (GXT - hx).abs() < HH_GAP
-                        if hm.all():
-                            # 多条 hold 同时活着时禁区会连成一片；这时只死守最近那一条，
-                            # 保证新 hold 至少不和它叠，而不是整行放开随便落
-                            hm = (GXT - hv[-1]).abs() < HH_GAP
+                        dm = torch.stack([(GXT - hx).abs() for hx in hv], 0)   # (k,NB)
+                        hm = (dm < HH_GAP).any(0)
+                        if bool(hm.all()):                                 # 无可行格
+                            cnt = (dm < HH_GAP).sum(0); dmin = dm.min(0).values
+                            ok = cnt == cnt.min()
+                            hm = ~(ok & (dmin == dmin[ok].max()))           # 只放开被压得最少、且离最近一条最远的格
                         blocked[j] |= hm
             blocked = blocked & ~blocked.all(dim=1, keepdim=True)   # 全封就整行放开，别退化成均匀随机
             if blocked.any():
@@ -606,7 +609,15 @@ def main():
         return
     if os.environ.get('RESUME') and os.path.exists(CKPT_OUT):
         load_ckpt(model, CKPT_OUT)
-        print('热启动', CKPT_OUT, flush=True)
+        # 老权重没存过这些键，load_ckpt 会把它们关掉；本轮显式传的环境变量要盖回去
+        global HGUARD, HLONG, TT_GAP, TT_ON, HH_GAP, HH_ON
+        HGUARD = float(os.environ.get('HGUARD', HGUARD))
+        HLONG = float(os.environ.get('HLONG', HLONG))
+        TT_GAP = float(os.environ.get('TT_GAP', TT_GAP))
+        TT_ON = int(os.environ.get('TT_ON', TT_ON))
+        HH_GAP = float(os.environ.get('HH_GAP', HH_GAP))
+        HH_ON = int(os.environ.get('HH_ON', HH_ON))
+        print('热启动', CKPT_OUT, 'HGUARD=%g TT=%g/%d HH=%g/%d' % (HGUARD, TT_GAP, TT_ON, HH_GAP, HH_ON), flush=True)
     ss_start = EPOCH - max(1, int(round(EPOCH * SS_FRAC))) if SS_FRAC > 0 else EPOCH
     opt = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=1e-4)
     fr = vidx[::max(1, len(vidx) // 8)][:8]          # 自回归 CE 只抽 8 首，逐音跑太慢
