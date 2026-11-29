@@ -286,11 +286,16 @@ class Batch:
                 tc = m['t'][t]
                 msk = np.zeros(NB, bool)
                 if HGUARD > 0 and tr.lact and int(s['type'][t]) in HGUARD_TY:
+                    gh = np.zeros(NB, bool)
                     for end, hx in tr.lact:
-                        if end > tc:
-                            msk |= (GXT.numpy() - hx).__abs__() < HGUARD
+                        if end > tc + 1e-3:
+                            gh |= (GXT.numpy() - hx).__abs__() < HGUARD
+                    if gh.any() and not (msk | gh).all():   # 并进去会全封就整张不并，别把别的约束一起废掉
+                        msk |= gh
                 if TT_ON and t > 0 and int(m['nb'][t]) > 0 and int(s['type'][t]) == 1 and int(s['type'][t - 1]) == 1:
-                    msk |= np.abs(GXT.numpy() - GXT[int(s['y'][t - 1])].item()) < TT_GAP
+                    gt = np.abs(GXT.numpy() - GXT[int(s['y'][t - 1])].item()) < TT_GAP
+                    if gt.any() and not (msk | gt).all():
+                        msk |= gt
                 if HH_ON and int(s['type'][t]) == 2:
                     hv = [hx for e, hx in tr.hact if e > tc + 1e-3]   # 还活着的 hold（含短条）；容差防 float32 误判接力长条
                     if hv:
@@ -300,7 +305,8 @@ class Batch:
                             cnt = (dm < HH_GAP).sum(0); dmin = dm.min(0)
                             ok = cnt == cnt.min()
                             hm = ~(ok & (dmin == dmin[ok].max()))       # 只放开被压得最少、且离最近一条最远的格
-                        msk |= hm
+                        if not (msk | hm).all():
+                            msk |= hm
                 if msk.any() and not msk.all():
                     blk[j, t - c0] = msk
                 tr.push(int(s['y'][t]), m['t'][t], m['nb'][t], m['hold'][t], m['end'][t], m['size'][t], bool(m['long'][t]), int(s['type'][t]))
@@ -404,13 +410,18 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
                     continue
                 if int(bt.ss[j]['type'][t]) not in HGUARD_TY:   # 只禁 Tap/Hold，Drag/Flick 放行
                     continue
+                gh = torch.zeros(NB, dtype=torch.bool, device=blocked.device)
                 for end, hx in bt.trk[j].lact:
-                    if end > tc[j]:
-                        blocked[j] |= (GXT - hx).abs() < HGUARD
+                    if end > tc[j] + 1e-3:
+                        gh |= (GXT - hx).abs() < HGUARD
+                if gh.any() and not bool((blocked[j] | gh).all()):   # 并进去会全封就整张不并
+                    blocked[j] |= gh
                 if TT_ON and pb[j].item() != NB and float(bt.R[j, t, 7]) <= 0 \
                         and int(bt.ss[j]['type'][t]) == 1 \
                         and bt.trk[j].tp == 1:       # 跨拍、Tap 接在上一个 Tap 后面
-                    blocked[j] |= (GXT - GXT[pb[j]]).abs() < TT_GAP
+                    gt = (GXT - GXT[pb[j]]).abs() < TT_GAP
+                    if gt.any() and not bool((blocked[j] | gt).all()):
+                        blocked[j] |= gt
                 if HH_ON and int(bt.ss[j]['type'][t]) == 2:
                     hv = [hx for e, hx in bt.trk[j].hact if e > tc[j] + 1e-3]   # 容差防 float32 误判接力长条
                     if hv:
@@ -420,7 +431,8 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
                             cnt = (dm < HH_GAP).sum(0); dmin = dm.min(0).values
                             ok = cnt == cnt.min()
                             hm = ~(ok & (dmin == dmin[ok].max()))           # 只放开被压得最少、且离最近一条最远的格
-                        blocked[j] |= hm
+                        if not bool((blocked[j] | hm).all()):
+                            blocked[j] |= hm
             blocked = blocked & ~blocked.all(dim=1, keepdim=True)   # 全封就整行放开，别退化成均匀随机
             if blocked.any():
                 logits = torch.where(blocked.unsqueeze(1), torch.full_like(logits, -30.0), logits)
