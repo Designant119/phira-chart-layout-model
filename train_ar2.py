@@ -94,6 +94,24 @@ GN_ON = int(os.environ.get('GN_ON', '1'))
 OP_W = float(os.environ.get('OP_W', '0.0'))
 
 
+def _farthest_np(gxs):
+    """同拍组禁区全封时，返回离组内所有已摆音最远的那一格（numpy）。"""
+    gx = GXT.numpy()
+    dmin = None
+    for v in gxs:
+        d = np.abs(gx - gx[v])
+        dmin = d if dmin is None else np.minimum(dmin, d)
+    return int(np.argmax(dmin))
+
+
+def _farthest_t(gxs):
+    dmin = None
+    for v in gxs:
+        d = (GXT - GXT[v]).abs()
+        dmin = d if dmin is None else torch.minimum(dmin, d)
+    return int(torch.argmax(dmin).item())
+
+
 def _blf(b):
     """遮蔽表统一转 float：刺激里可能给 numpy 也可能给 Tensor。"""
     return b.float() if isinstance(b, torch.Tensor) else torch.from_numpy(b).float()
@@ -331,6 +349,8 @@ class Batch:
                             hm = ~(ok & (dmin == dmin[ok].max()))       # 只放开被压得最少、且离最近一条最远的格
                         if not (msk | hm).all():
                             msk |= hm
+                if msk.all() and tr.gx:                 # 整组避让把格子封死了：只放开离整组最远的那一格
+                    msk = np.ones(NB, bool); msk[_farthest_np(tr.gx)] = False
                 if msk.any() and not msk.all():
                     blk[j, t - c0] = msk
                 tr.push(int(s['y'][t]), m['t'][t], m['nb'][t], m['hold'][t], m['end'][t], m['size'][t], bool(m['long'][t]), int(s['type'][t]))
@@ -476,6 +496,16 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
                             hm = ~(ok & (dmin == dmin[ok].max()))           # 只放开被压得最少、且离最近一条最远的格
                         if not bool((blocked[j] | hm).all()):
                             blocked[j] |= hm
+            if blocked.all(dim=1).any():               # 整组避让把格子封死了：每行只放开离整组最远的那一格
+                full = blocked.all(dim=1)
+                for j in range(B):
+                    if not bool(full[j]):
+                        continue
+                    if bt.trk[j].gx:
+                        blocked[j] = True
+                        blocked[j, _farthest_t(bt.trk[j].gx)] = False
+                    else:
+                        blocked[j] = False
             blocked = blocked & ~blocked.all(dim=1, keepdim=True)   # 全封就整行放开，别退化成均匀随机
             pon = None
             if blocked.any():
