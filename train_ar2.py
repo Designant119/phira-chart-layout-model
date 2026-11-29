@@ -669,7 +669,7 @@ def main():
     if os.environ.get('RESUME') and os.path.exists(CKPT_OUT):
         load_ckpt(model, CKPT_OUT)
         # 老权重没存过这些键，load_ckpt 会把它们关掉；本轮显式传的环境变量要盖回去
-        global HGUARD, HLONG, TT_GAP, TT_ON, HH_GAP, HH_ON, GN_GAP, GN_ON, OP_W, OP_W
+        global HGUARD, HLONG, TT_GAP, TT_ON, HH_GAP, HH_ON, GN_GAP, GN_ON, OP_W
         HGUARD = float(os.environ.get('HGUARD', HGUARD))
         HLONG = float(os.environ.get('HLONG', HLONG))
         TT_GAP = float(os.environ.get('TT_GAP', TT_GAP))
