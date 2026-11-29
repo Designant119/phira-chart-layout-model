@@ -85,6 +85,10 @@ TT_ON = int(os.environ.get('TT_ON', '1'))         # 总开关
 # 200-250 那档是「并排双长条」的常用手法。所以取 180：只剩真正贴在一起的才禁。
 HH_GAP = float(os.environ.get('HH_GAP', '180.0'))
 HH_ON = int(os.environ.get('HH_ON', '1'))
+# 全体音间距：不分类型，任意两颗相邻音的横向间距都要 >GN_GAP（含同拍多押、含原地重按）
+# 真谱里所有相邻音对 <270 占 38.2%，这一刀会剔掉近四成真值步，训练要接受这个代价
+GN_GAP = float(os.environ.get('GN_GAP', '270.0'))
+GN_ON = int(os.environ.get('GN_ON', '1'))
 # 塑形罚：沿用 train_ar 默认开着的那两条（跨拍半叠禁带、同拍最小间距），单位是坐标所以与格子数无关
 BANW = float(os.environ.get('BANW', '2.0'))
 GAPLO = float(os.environ.get('GAPLO', '20.0'))
@@ -297,6 +301,10 @@ class Batch:
                     gt[int(s['y'][t - 1])] = False    # 原地重按放行：同一点连敲是节奏锚点，不是两颗挤
                     if gt.any() and not (msk | gt).all():
                         msk |= gt
+                if GN_ON and t > 0:
+                    gn = np.abs(GXT.numpy() - GXT[int(s['y'][t - 1])].item()) < GN_GAP
+                    if gn.any() and not (msk | gn).all():   # 相邻音不分类型，全都要拉开
+                        msk |= gn
                 if HH_ON and int(s['type'][t]) == 2:
                     hv = [hx for e, hx in tr.hact if e > tc + 1e-3]   # 还活着的 hold（含短条）；容差防 float32 误判接力长条
                     if hv:
@@ -341,11 +349,12 @@ def save_ckpt(model, path):
     sd['HGUARD'] = HGUARD; sd['HLONG'] = HLONG   # 训练时的长条口径必须跟着权重走
     sd['TT_GAP'] = TT_GAP; sd['TT_ON'] = TT_ON  # Tap→Tap 间距同理，别让推理端靠默认值碰巧一致
     sd['HH_GAP'] = HH_GAP; sd['HH_ON'] = HH_ON  # Hold→Hold 不叠，口径跟权重走
+    sd['GN_GAP'] = GN_GAP; sd['GN_ON'] = GN_ON  # 全体音间距，口径跟权重走
     torch.save(sd, path)
 
 
 def load_ckpt(model, path):
-    global HGUARD, HLONG, TT_GAP, TT_ON, HH_GAP, HH_ON
+    global HGUARD, HLONG, TT_GAP, TT_ON, HH_GAP, HH_ON, GN_GAP, GN_ON
     sd = torch.load(path, map_location='cpu')
     own = model.state_dict()
     if sd.get('HGUARD') is not None:
@@ -358,7 +367,11 @@ def load_ckpt(model, path):
         HH_GAP = float(sd['HH_GAP']); HH_ON = int(sd.get('HH_ON', HH_ON))
     else:
         HH_GAP, HH_ON = 0.0, 0            # 同上：老权重不许被新约束打补丁
-    extra = set(sd) - set(own) - {'HGUARD', 'HLONG', 'TT_GAP', 'TT_ON', 'HH_GAP', 'HH_ON'}     # 旧权重没有这些口径，允许缺
+    if sd.get('GN_GAP') is not None:
+        GN_GAP = float(sd['GN_GAP']); GN_ON = int(sd.get('GN_ON', GN_ON))
+    else:
+        GN_GAP, GN_ON = 0.0, 0
+    extra = set(sd) - set(own) - {'HGUARD', 'HLONG', 'TT_GAP', 'TT_ON', 'HH_GAP', 'HH_ON', 'GN_GAP', 'GN_ON'}     # 旧权重没有这些口径，允许缺
     if sd.get('NB') != NB or sd.get('FEATVER') != FEATVER or extra != {'NB', 'FEATVER'} or set(own) - set(sd):
         raise SystemExit('权重 %s 与当前代码不匹配：NB=%s FEATVER=%s（代码是 %d / %d）' % (
             path, sd.get('NB'), sd.get('FEATVER'), NB, FEATVER))
@@ -402,7 +415,7 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
                 bt.trk[j].feat(bt.ss[j]['meta']['t'][t], S[j])
         pb = torch.tensor([ys[j] if t < cut[j] else bt.pbn[j, t] for j in range(B)], dtype=torch.long)
         logits, st_h = model(torch.cat([bt.R[:, t], torch.from_numpy(S)], -1).unsqueeze(1), pb[:, None], st_h, bt.sid)
-        if HGUARD > 0 or TT_ON or HH_ON:
+        if HGUARD > 0 or TT_ON or HH_ON or GN_ON:
             # 长条避让 + Tap→Tap 间距：和训练/推理共用这一步，模型在剩下的格里挑
             blocked = torch.zeros_like(logits[:, 0], dtype=torch.bool)
             tc = [bt.ss[j]['meta']['t'][t] if t < bt.lens[j] else -1e9 for j in range(B)]
@@ -424,6 +437,10 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
                     gt[pb[j]] = False                 # 原地重按放行
                     if gt.any() and not bool((blocked[j] | gt).all()):
                         blocked[j] |= gt
+                if GN_ON and pb[j].item() != NB:
+                    gn2 = (GXT - GXT[pb[j]]).abs() < GN_GAP
+                    if gn2.any() and not bool((blocked[j] | gn2).all()):
+                        blocked[j] |= gn2
                 if HH_ON and int(bt.ss[j]['type'][t]) == 2:
                     hv = [hx for e, hx in bt.trk[j].hact if e > tc[j] + 1e-3]   # 容差防 float32 误判接力长条
                     if hv:
@@ -492,7 +509,7 @@ def train_batch(model, opt, bt, cut):
             nll, pen = pos_loss(logits, bt.PB[:, a:c1], bt.R[:, a:c1, 7] > 0, bt.Y[:, a:c1], LS, True)
             L.append(nll); P.append(pen)
         Mc = bt.M[:, c0:c1].clone()
-        if HGUARD > 0 or TT_ON or HH_ON:
+        if HGUARD > 0 or TT_ON or HH_ON or GN_ON:
             assert tbk.dim() == 2 and tuple(tbk.shape) == (bt.B, c1 - c0), 'tbk 形状 %s 应为 %s' % (tbk.shape, (bt.B, c1 - c0))
             n2 = min(Mc.shape[1], tbk.shape[1])
             if n2 > 0:
@@ -527,7 +544,7 @@ def evaluate(model, songs, idx, bs=32):
                 logits = torch.where(blk, torch.full_like(logits, -30.0), logits)
             lg = logits.transpose(1, 2)
             M = bt.M[:, c0:c1].clone()
-            if HGUARD > 0 or TT_ON or HH_ON:
+            if HGUARD > 0 or TT_ON or HH_ON or GN_ON:
                 tb = blk.gather(2, bt.Y[:, c0:c1, None].clamp(0, NB - 1)).squeeze(2).float()
                 M = M * (1.0 - tb)                      # 目标落在被封格的步不算，和训练同口径
             s1 += float((F.cross_entropy(lg, bt.Y[:, c0:c1], reduction='none') * M).sum())
@@ -624,13 +641,15 @@ def main():
     if os.environ.get('RESUME') and os.path.exists(CKPT_OUT):
         load_ckpt(model, CKPT_OUT)
         # 老权重没存过这些键，load_ckpt 会把它们关掉；本轮显式传的环境变量要盖回去
-        global HGUARD, HLONG, TT_GAP, TT_ON, HH_GAP, HH_ON
+        global HGUARD, HLONG, TT_GAP, TT_ON, HH_GAP, HH_ON, GN_GAP, GN_ON
         HGUARD = float(os.environ.get('HGUARD', HGUARD))
         HLONG = float(os.environ.get('HLONG', HLONG))
         TT_GAP = float(os.environ.get('TT_GAP', TT_GAP))
         TT_ON = int(os.environ.get('TT_ON', TT_ON))
         HH_GAP = float(os.environ.get('HH_GAP', HH_GAP))
         HH_ON = int(os.environ.get('HH_ON', HH_ON))
+        GN_GAP = float(os.environ.get('GN_GAP', GN_GAP))
+        GN_ON = int(os.environ.get('GN_ON', GN_ON))
         print('热启动', CKPT_OUT, 'HGUARD=%g TT=%g/%d HH=%g/%d' % (HGUARD, TT_GAP, TT_ON, HH_GAP, HH_ON), flush=True)
     ss_start = EPOCH - max(1, int(round(EPOCH * SS_FRAC))) if SS_FRAC > 0 else EPOCH
     opt = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=1e-4)
