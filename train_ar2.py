@@ -15,6 +15,7 @@
   EPOCH=0 python3 train_ar2.py --limit 200     # 只跑自检（熵基线 + 初始 CE + 因果性）
 环境变量：EPOCH(5) BS(16) CHUNK(256) LR(2e-3) LS(0.03) CLIP(1.0) TAG CKPT_OUT RESUME SNAP
           SS_FRAC(0.2)   塑形罚沿用旧名：BANW(2.0) GAPLO(20) GAPHI(135) SBAN(180) SBW(3.0)
+          硬约束：HARD_ON(1) ADJ_ON(1) EDGE_GAP(270)  软罚：OP_W(0)
 推理：m = load_ckpt(ARNet2(), 'arnet2_xx.pt'); bins, sid = free_run(m, notes, sid=None)
 """
 import os
@@ -71,46 +72,20 @@ MAXLEN = int(os.environ.get('MAXLEN', '4096'))       # 单曲最长音数，超�
 SS_FRAC = float(os.environ.get('SS_FRAC', '0.2'))    # 最后这么多比例的 epoch 做 scheduled sampling
 SS_LO, SS_HI = 0.1, 0.3
 SSP = float(os.environ.get('SSP', '0.0'))    # 逐音概率：这一整首全程都用自己采样（模拟推理）
-# 长条避让：只治「超长 hold」。短 hold 是节奏的一部分，真谱本来就会压在上面；
-# 但超过 HLONG 秒的长条会在屏幕上拉成一整条，note 压进去观感直接毁
-HGUARD = float(os.environ.get('HGUARD', '0.0'))   # 距长条中心 <HGUARD 的格直接禁；0=关
-HLONG = float(os.environ.get('HLONG', '2.0'))     # 超过这么多秒才算长条
-# 只禁 Tap(1) 和 Hold(2) 压长条。Drag 顺着长条滑、Flick 划过都是谱师常用手法，放行
-HGUARD_TY = (1, 2, 3, 4)
-# Tap→Tap 不许挤在一起：两颗 Tap 的横向间距 <TT_GAP 直接禁。用户要的是观感，真谱里
-# 44.5% 的 Tap→Tap 本来就小于这个值，所以这些步同样从 loss 里剔掉（否则梯度反着推）
-TT_GAP = float(os.environ.get('TT_GAP', '270.0'))
-TT_ON = int(os.environ.get('TT_ON', '1'))         # 总开关
-# Hold→Hold 不许叠：上一条 hold 还没结束，新的 hold 不能落在它附近。
-# 真谱（同判定线、时间重叠的 hold 对）：<180 占 4.3%、<270 占 33.4%，间距 0 占 1.1%；
-# 200-250 那档是「并排双长条」的常用手法。所以取 180：只剩真正贴在一起的才禁。
-HH_GAP = float(os.environ.get('HH_GAP', '180.0'))
-HH_ON = int(os.environ.get('HH_ON', '1'))
-# 全体音间距：不分类型，任意两颗相邻音的横向间距都要 >GN_GAP（含同拍多押、含原地重按）
-# 真谱里所有相邻音对 <270 占 38.2%，这一刀会剔掉近四成真值步，训练要接受这个代价
-GN_GAP = float(os.environ.get('GN_GAP', '270.0'))
-GN_ON = int(os.environ.get('GN_ON', '1'))
-# 软惩罚：OP_W>0 时不再把禁区格 logits 打到 -30，改成在 loss 里按「禁区格概率总和」加罚，
+HLONG = float(os.environ.get('HLONG', '2.0'))     # 超过这么多秒才算长条（只给段状态特征分「长/短」用）
+# 两条硬约束，训练（teacher-forcing / scheduled sampling）和推理采样共用同一张禁区表 forbid_np：
+#  ① 任意两颗音（不分类型，含同拍多押）边缘间距 ≥ EDGE_GAP。note 固定宽 NOTE_W，所以是中心距 ≥ EDGE_GAP+NOTE_W；
+#     27 格 × 50 下就是格距 ≥ 8，边界内 25 格 → 同屏最多 4 颗，4 押只有 {1,9,17,25} 一种摆法
+#  ② note 边缘不出左右屏：第 0/26 格中心 ±650，边缘到 ±700，直接禁
+# 「任意两颗音」指同一时刻在屏幕上的：同拍已摆的整组、此刻还活着的 hold（任意长度）；
+# ADJ_ON=1 时跨拍的首音还要避开上一颗音（相邻音口径）。真谱 1500 首：ADJ_ON=1 时 41% 的真值步合规
+# （59% 从 loss 剔掉），几何上无解的（≥5 颗同屏等）占 4%；ADJ_ON=0 时分别是 80% / 3.5%
+HARD_ON = int(os.environ.get('HARD_ON', '1'))     # 两条硬约束总开关
+ADJ_ON = int(os.environ.get('ADJ_ON', '1'))       # 跨拍相邻的上一颗音也要拉开
+EDGE_GAP = float(os.environ.get('EDGE_GAP', '270.0'))
+# 软惩罚：OP_W>0 时不再把禁区格 logits 打到 -60，改成在 loss 里按「禁区格概率总和」加罚，
 # 训练和推理都不硬封。模型自己学会躲，但允许它在万不得已时压线
 OP_W = float(os.environ.get('OP_W', '0.0'))
-
-
-def _farthest_np(gxs):
-    """同拍组禁区全封时，返回离组内所有已摆音最远的那一格（numpy）。"""
-    gx = GXT.numpy()
-    dmin = None
-    for v in gxs:
-        d = np.abs(gx - gx[v])
-        dmin = d if dmin is None else np.minimum(dmin, d)
-    return int(np.argmax(dmin))
-
-
-def _farthest_t(gxs):
-    dmin = None
-    for v in gxs:
-        d = (GXT - GXT[v]).abs()
-        dmin = d if dmin is None else torch.minimum(dmin, d)
-    return int(torch.argmax(dmin).item())
 
 
 def _blf(b):
@@ -126,6 +101,41 @@ TAG = os.environ.get('TAG') or time.strftime('%m%d_%H%M')
 CKPT_OUT = os.environ.get('CKPT_OUT') or 'arnet2_%s.pt' % TAG
 
 GXT = torch.tensor([g2x(i) for i in range(NB)], dtype=torch.float32)
+
+
+# ---------- 禁区表：训练与采样只走这三个函数，口径不可能再分叉 ----------
+def occupy(tr, nb, tc, adj=ADJ_ON):
+    """这颗音要避开的音的中心 x：同拍已摆的整组 + 此刻还活着的 hold（容差防 float32 把接力长条误判成还活着）
+    + 跨拍首音的上一颗音。tr.gx 在 push 时才清组，所以新拍首音要用 nb 把上一拍组剔掉，只留 tr.yp 那一颗。"""
+    occ = [] if nb else [float(GXT[g]) for g in tr.gx]
+    occ += [float(hx) for e, hx in tr.hact if e > tc + 1e-3]
+    if adj and nb and tr.yp is not None:
+        occ.append(float(GXT[tr.yp]))
+    return occ
+
+
+def forbid_np(occ):
+    """bool[NB] 禁区表：出界格 ∪ 距任一占用音中心 < EDGE_GAP+NOTE_W 的格（边缘间距 < EDGE_GAP）。"""
+    m = np.abs(GXT.numpy()) > HALF - NOTE_W / 2.0
+    gx = GXT.numpy()
+    for x in occ:
+        m |= np.abs(gx - x) < EDGE_GAP + NOTE_W
+    return m
+
+
+def release_np(occ):
+    """禁区全封（≥5 颗同屏这类几何上无解）：只放开离所有占用音最远的边界内一格。
+    边界绝不让步，间距只在无解时让这一步。"""
+    m = np.ones(NB, bool)
+    if occ:
+        gx = GXT.numpy(); d = None
+        for x in occ:
+            v = np.abs(gx - x); d = v if d is None else np.minimum(d, v)
+        d[np.abs(gx) > HALF - NOTE_W / 2.0] = -1.0
+        m[int(np.argmax(d))] = False
+    else:                                       # 没有占用音还全封不可能出现；保险起见放开全部边界内格
+        m[np.abs(gx) <= HALF - NOTE_W / 2.0] = False
+    return m
 
 
 # ---------- 数据 ----------
@@ -184,14 +194,14 @@ class SegState:
 
     def __init__(self):
         self.yp = None                      # 上一音格位（还没有音时 None）
-        self.tp = 0                         # 上一音的类型（1Tap/2Hold/3Flick/4Drag）
+        self.tp = 0                         # 上一音的类型（1Tap/2Hold/3Flick/4Drag）；现在只记不用，硬约束不分类型
         self.dir = 0                        # 当前 run 方向 -1/0/+1
         self.run = 0                        # 当前 run 已连续同向走了几拍
         self.stand = 0                      # 上一音所在格已连续落了几颗音
         self.h32 = deque(maxlen=32); self.c32 = np.zeros(NB, np.float32)
         self.h8 = deque(maxlen=8); self.c8 = np.zeros(NB, np.float32)
         self.act = []                       # 还活着的长押 [(结束时间, x, size)]
-        self.lact = []                      # 还活着的「超长条」[(结束时间, x)]，只这几条要求避让
+        self.lact = []                      # 还活着的「超长条」[(结束时间, x)]；现在只记不用，硬约束按 hact 全管
         self.hact = []                      # 还活着的所有 hold [(结束时间, x)]，给 Hold→Hold 不叠用
         self.gx = []                        # 当前同拍组里已经摆下的格位，多押要整组避让
 
@@ -268,7 +278,7 @@ def make_song(ns, sid):
     x = np.array([float(z.get('x_abs', z.get('x', 0)) or 0) for z in ns], np.float32)
     y = np.array([x2g(v) for v in x], np.int64)
     return {'x': x, 'y': y, 'rhy': rhythm_feats(ns), 'meta': song_meta(ns), 'sid': int(sid),
-            'type': np.array([int(z.get('type', 1)) for z in ns], np.int64)}   # 长条避让要按类型放行 drag/flick
+            'type': np.array([int(z.get('type', 1)) for z in ns], np.int64)}   # 推进 tracker 用（硬约束本身不分类型）
 
 
 def load_data(paths, rng):
@@ -320,42 +330,13 @@ class Batch:
             for t in range(c0, min(c1, self.lens[j])):
                 tr.feat(m['t'][t], S[j, t - c0])
                 tc = m['t'][t]
-                msk = np.zeros(NB, bool)
-                if HGUARD > 0 and tr.lact and int(s['type'][t]) in HGUARD_TY:
-                    gh = np.zeros(NB, bool)
-                    for end, hx in tr.lact:
-                        if end > tc + 1e-3:
-                            gh |= (GXT.numpy() - hx).__abs__() < HGUARD + NOTE_W
-                    if gh.any() and not (msk | gh).all():   # 并进去会全封就整张不并，别把别的约束一起废掉
-                        msk |= gh
-                if TT_ON and t > 0 and int(m['nb'][t]) > 0 and int(s['type'][t]) == 1 and int(s['type'][t - 1]) == 1:
-                    gt = np.abs(GXT.numpy() - GXT[int(s['y'][t - 1])].item()) < TT_GAP + NOTE_W
-                    gt[int(s['y'][t - 1])] = False    # 原地重按放行：同一点连敲是节奏锚点，不是两颗挤
-                    if gt.any() and not (msk | gt).all():
-                        msk |= gt
-                if GN_ON and tr.gx:                 # 同拍多押要跟整组已摆的每一颗都拉开，不能只让上一颗
-                    gn = (np.abs(GXT.numpy()) > HALF - NOTE_W / 2.0)   # 屏幕边界：note 边缘不许出界
-                    for gx in tr.gx:
-                        gn |= np.abs(GXT.numpy() - GXT[gx].item()) < GN_GAP + NOTE_W
-                    if gn.any():                       # 相邻音不分类型，全都要拉开
-                        if (msk | gn).all():             # 组太大全封：只放开离整组最远的那一格，别整张丢掉
-                            msk = np.ones(NB, bool); msk[_farthest_np(tr.gx)] = False
-                        else:
-                            msk |= gn
-                if HH_ON and int(s['type'][t]) == 2:
-                    hv = [hx for e, hx in tr.hact if e > tc + 1e-3]   # 还活着的 hold（含短条）；容差防 float32 误判接力长条
-                    if hv:
-                        dm = np.stack([np.abs(GXT.numpy() - hx) - NOTE_W for hx in hv], 0)   # (k,NB)
-                        hm = (dm < HH_GAP).any(0)
-                        if hm.all():                                   # 无可行格
-                            cnt = (dm < HH_GAP).sum(0); dmin = dm.min(0)
-                            ok = cnt == cnt.min()
-                            hm = ~(ok & (dmin == dmin[ok].max()))       # 只放开被压得最少、且离最近一条最远的格
-                        if not (msk | hm).all():
-                            msk |= hm
-                if msk.all() and tr.gx:                 # 整组避让把格子封死了：只放开离整组最远的那一格
-                    msk = np.ones(NB, bool); msk[_farthest_np(tr.gx)] = False
-                if msk.any() and not msk.all():
+                msk = None
+                if HARD_ON:                       # 边缘间距 ≥EDGE_GAP + 边缘不出屏；全封时只放开最远的边界内一格
+                    occ = occupy(tr, bool(m['nb'][t]), tc)
+                    msk = forbid_np(occ)
+                    if msk.all():
+                        msk = release_np(occ)
+                if msk is not None and msk.any():
                     blk[j, t - c0] = msk
                 tr.push(int(s['y'][t]), m['t'][t], m['nb'][t], m['hold'][t], m['end'][t], m['size'][t], bool(m['long'][t]), int(s['type'][t]))
         return torch.from_numpy(S), torch.from_numpy(blk)
@@ -385,38 +366,32 @@ class ARNet2(nn.Module):
 def save_ckpt(model, path):
     sd = {k: v.detach().cpu() for k, v in model.state_dict().items()}
     sd['NB'] = NB; sd['FEATVER'] = FEATVER       # meta：推理端据此识别格子数和特征布局
-    sd['HGUARD'] = HGUARD; sd['HLONG'] = HLONG   # 训练时的长条口径必须跟着权重走
-    sd['TT_GAP'] = TT_GAP; sd['TT_ON'] = TT_ON  # Tap→Tap 间距同理，别让推理端靠默认值碰巧一致
-    sd['HH_GAP'] = HH_GAP; sd['HH_ON'] = HH_ON  # Hold→Hold 不叠，口径跟权重走
-    sd['GN_GAP'] = GN_GAP; sd['GN_ON'] = GN_ON  # 全体音间距，口径跟权重走
-    sd['OP_W'] = OP_W                           # 软罚权重，口径跟权重走
+    sd['HLONG'] = HLONG                           # 段状态特征里「长条」的口径跟着权重走
+    sd['HARD_ON'] = HARD_ON; sd['ADJ_ON'] = ADJ_ON; sd['EDGE_GAP'] = EDGE_GAP; sd['NOTE_W'] = NOTE_W   # 两条硬约束的口径同理，别让推理端靠默认值碰巧一致
+    sd['OP_W'] = OP_W                             # 软罚权重，口径跟着权重走
     torch.save(sd, path)
 
 
+CKPT_KEYS = {'NB', 'FEATVER', 'HLONG', 'HARD_ON', 'ADJ_ON', 'EDGE_GAP', 'NOTE_W', 'OP_W',
+             'HGUARD', 'TT_GAP', 'TT_ON', 'HH_GAP', 'HH_ON', 'GN_GAP', 'GN_ON'}     # 后六个是老权重里的旧约束口径，允许缺、读到了也不用
+
+
 def load_ckpt(model, path):
-    global HGUARD, HLONG, TT_GAP, TT_ON, HH_GAP, HH_ON, GN_GAP, GN_ON, OP_W
+    global HLONG, HARD_ON, ADJ_ON, EDGE_GAP, OP_W
     sd = torch.load(path, map_location='cpu')
     own = model.state_dict()
-    if sd.get('HGUARD') is not None:
-        HGUARD = float(sd['HGUARD']); HLONG = float(sd.get('HLONG', HLONG))
-    if sd.get('TT_GAP') is not None:
-        TT_GAP = float(sd['TT_GAP']); TT_ON = int(sd.get('TT_ON', TT_ON))
+    if sd.get('HLONG') is not None:
+        HLONG = float(sd['HLONG'])
+    if sd.get('EDGE_GAP') is not None:
+        HARD_ON = int(sd.get('HARD_ON', 1)); ADJ_ON = int(sd.get('ADJ_ON', 1)); EDGE_GAP = float(sd['EDGE_GAP'])
     else:
-        TT_GAP, TT_ON = 0.0, 0            # 没存过 TT 口径 = 训练时没开，推理也不许偷偷开
-    if sd.get('HH_GAP') is not None:
-        HH_GAP = float(sd['HH_GAP']); HH_ON = int(sd.get('HH_ON', HH_ON))
-    else:
-        HH_GAP, HH_ON = 0.0, 0            # 同上：老权重不许被新约束打补丁
-    if sd.get('GN_GAP') is not None:
-        GN_GAP = float(sd['GN_GAP']); GN_ON = int(sd.get('GN_ON', GN_ON))
-    else:
-        GN_GAP, GN_ON = 0.0, 0
+        HARD_ON, ADJ_ON = 0, 0                # 老权重不是用这两条硬约束练的，推理也不许偷偷打补丁
     if sd.get('OP_W') is not None:
         OP_W = float(sd['OP_W'])
     else:
         OP_W = 0.0                                # 老权重没软罚
-    extra = set(sd) - set(own) - {'HGUARD', 'HLONG', 'TT_GAP', 'TT_ON', 'HH_GAP', 'HH_ON', 'GN_GAP', 'GN_ON', 'OP_W'}     # 旧权重没有这些口径，允许缺
-    if sd.get('NB') != NB or sd.get('FEATVER') != FEATVER or extra != {'NB', 'FEATVER'} or set(own) - set(sd):
+    extra = set(sd) - set(own)                   # 非权重键：NB/FEATVER 必须有，其余只允许 CKPT_KEYS 里的口径键
+    if sd.get('NB') != NB or sd.get('FEATVER') != FEATVER or not {'NB', 'FEATVER'} <= extra or extra - CKPT_KEYS or set(own) - set(sd):
         raise SystemExit('权重 %s 与当前代码不匹配：NB=%s FEATVER=%s（代码是 %d / %d）' % (
             path, sd.get('NB'), sd.get('FEATVER'), NB, FEATVER))
     model.load_state_dict({k: v for k, v in sd.items() if k in own})
@@ -459,87 +434,35 @@ def step_chunk(model, bt, t0, t1, st_h, cut, ls=0.0, shape=False, gen=None, temp
                 bt.trk[j].feat(bt.ss[j]['meta']['t'][t], S[j])
         pb = torch.tensor([ys[j] if t < cut[j] else bt.pbn[j, t] for j in range(B)], dtype=torch.long)
         logits, st_h = model(torch.cat([bt.R[:, t], torch.from_numpy(S)], -1).unsqueeze(1), pb[:, None], st_h, bt.sid)
-        if HGUARD > 0 or TT_ON or HH_ON or GN_ON:
-            # 长条避让 + Tap→Tap 间距：和训练/推理共用这一步，模型在剩下的格里挑
-            blocked = torch.zeros_like(logits[:, 0], dtype=torch.bool)
-            tc = [bt.ss[j]['meta']['t'][t] if t < bt.lens[j] else -1e9 for j in range(B)]
+        pon = None
+        samp_logits = None
+        if HARD_ON:
+            # 两条硬约束：和 bulk_state 共用 occupy/forbid_np/release_np，采样只能在剩下的格里挑
+            blocked = torch.zeros(B, NB, dtype=torch.bool)
             for j in range(B):
-                if t >= bt.lens[j]:
-                    continue
-                if GN_ON:
-                    if os.environ.get('GN_DBG') and t < 40:
-                        print('DBG0 t=%d ty=%d gx=%s pb=%s' % (t, int(bt.ss[j]['type'][t]), bt.trk[j].gx, pb[j].item()))
-                    # 全体音间距不分类型，Drag/Flick 也要拉开（不能放在类型门后面，否则会被 continue 跳过）；
-                    # 同拍多押要跟整组已摆的每一颗都拉开
-                    gn2 = (GXT.abs() > HALF - NOTE_W / 2.0)            # 屏幕边界：note 边缘不许出界
-                    for gx in bt.trk[j].gx:
-                        gn2 |= (GXT - GXT[gx]).abs() < GN_GAP + NOTE_W
-                    if bool(gn2.any()):
-                        if bool((blocked[j] | gn2).all()):    # 全封：只放开离整组最远的那一格
-                            blocked[j] = True
-                            blocked[j, _farthest_t(bt.trk[j].gx)] = False
-                        else:
-                            blocked[j] |= gn2
-                if int(bt.ss[j]['type'][t]) not in HGUARD_TY:   # 长条避让/TT/HH 只针对 Tap/Hold，Drag/Flick 放行
-                    continue
-                gh = torch.zeros(NB, dtype=torch.bool, device=blocked.device)
-                for end, hx in bt.trk[j].lact:
-                    if end > tc[j] + 1e-3:
-                        gh |= (GXT - hx).abs() < HGUARD + NOTE_W
-                if gh.any() and not bool((blocked[j] | gh).all()):   # 并进去会全封就整张不并
-                    blocked[j] |= gh
-                if TT_ON and pb[j].item() != NB and float(bt.R[j, t, 7]) <= 0 \
-                        and int(bt.ss[j]['type'][t]) == 1 \
-                        and bt.trk[j].tp == 1:       # 跨拍、Tap 接在上一个 Tap 后面
-                    gt = (GXT - GXT[pb[j]]).abs() < TT_GAP + NOTE_W
-                    gt[pb[j]] = False                 # 原地重按放行
-                    if gt.any() and not bool((blocked[j] | gt).all()):
-                        blocked[j] |= gt
-                if HH_ON and int(bt.ss[j]['type'][t]) == 2:
-                    hv = [hx for e, hx in bt.trk[j].hact if e > tc[j] + 1e-3]   # 容差防 float32 误判接力长条
-                    if hv:
-                        dm = torch.stack([(GXT - hx).abs() - NOTE_W for hx in hv], 0)   # (k,NB)
-                        hm = (dm < HH_GAP).any(0)
-                        if bool(hm.all()):                                 # 无可行格
-                            cnt = (dm < HH_GAP).sum(0); dmin = dm.min(0).values
-                            ok = cnt == cnt.min()
-                            hm = ~(ok & (dmin == dmin[ok].max()))           # 只放开被压得最少、且离最近一条最远的格
-                        if not bool((blocked[j] | hm).all()):
-                            blocked[j] |= hm
-            if os.environ.get('GN_DBG') and blocked.shape[-1] == NB and t < 40:
-                for j in range(B):
-                    if bt.trk[j].gx and t < 40:
-                        print('DBG1 t=%d j=%d gx=%s blocked=%s' % (t, j, bt.trk[j].gx, ''.join('1' if v else '0' for v in blocked[j].tolist())))
-            if os.environ.get('GN_DBG') and t < 40:
-                for j in range(B):
-                    print('DBGX t=%d gx=%s gn2=%s blocked=%s' % (t, bt.trk[j].gx,
-                          ''.join('1' if v else '0' for v in gn2.tolist()) if 'gn2' in dir() else 'NA',
-                          ''.join('1' if v else '0' for v in blocked[j].tolist())))
-            if blocked.all(dim=1).any():               # 整组避让把格子封死了：每行只放开离整组最远的那一格
-                full = blocked.all(dim=1)
-                for j in range(B):
-                    if not bool(full[j]):
-                        continue
-                    if bt.trk[j].gx:
-                        blocked[j] = True
-                        blocked[j, _farthest_t(bt.trk[j].gx)] = False
-                    else:
-                        blocked[j] = False
-            blocked = blocked & ~blocked.all(dim=1, keepdim=True)   # 全封就整行放开，别退化成均匀随机
-            pon = None
+                if t < bt.lens[j]:
+                    mt = bt.ss[j]['meta']
+                    occ = occupy(bt.trk[j], bool(mt['nb'][t]), mt['t'][t])
+                    m = forbid_np(occ)
+                    if m.all():
+                        m = release_np(occ)
+                    blocked[j] = torch.from_numpy(m)
             if blocked.any():
                 if OP_W > 0:
                     pb_ = torch.softmax(logits[:, 0], -1)
                     pon = OP_W * (pb_ * blocked.float()).sum(-1)     # 禁区格概率总和 → 当惩罚
                 else:
                     logits = torch.where(blocked.unsqueeze(1), torch.full_like(logits, -60.0), logits)
+                    # 采样那一路要用 -inf 而不是 -60：模型自己的 logit 能低到 -55，-60 只差几个量级，禁区格照样会被抽中。
+                    # loss 那路仍用 -60（-inf × label_smoothing 会把 loss 炸掉）
+                    samp_logits = logits[:, 0].masked_fill(blocked, float('-inf'))
             TB.append(blocked.gather(1, bt.Y[:, t, None].clamp(0, NB - 1)).float().squeeze(1))
         l, p = pos_loss(logits, pb[:, None], bt.R[:, t, 7] > 0, bt.Y[:, t, None], ls, shape)
         if pon is not None:
             l = l + pon[:, None]                                  # 软罚挂在 nll 上，照样按有效步加权
         L.append(l[:, 0]); P.append(p[:, 0])
         with torch.no_grad():
-            samp = torch.multinomial(torch.softmax(logits[:, 0] / temp, -1), 1, generator=gen)[:, 0].tolist()
+            samp = torch.multinomial(torch.softmax((logits[:, 0] if samp_logits is None else samp_logits) / temp, -1), 1, generator=gen)[:, 0].tolist()
         for j in range(B):
             if t >= bt.lens[j]:
                 continue
@@ -596,7 +519,7 @@ def train_batch(model, opt, bt, cut):
                 nll = nll + pon
             L.append(nll); P.append(pen)
         Mc = bt.M[:, c0:c1].clone()
-        if HGUARD > 0 or TT_ON or HH_ON or GN_ON:
+        if HARD_ON:
             assert tbk.dim() == 2 and tuple(tbk.shape) == (bt.B, c1 - c0), 'tbk 形状 %s 应为 %s' % (tbk.shape, (bt.B, c1 - c0))
             n2 = min(Mc.shape[1], tbk.shape[1])
             if n2 > 0:
@@ -636,7 +559,7 @@ def evaluate(model, songs, idx, bs=32):
                     logits = torch.where(blk, torch.full_like(logits, -60.0), logits)
             lg = logits.transpose(1, 2)
             M = bt.M[:, c0:c1].clone()
-            if HGUARD > 0 or TT_ON or HH_ON or GN_ON:
+            if HARD_ON:
                 tb = blk.gather(2, bt.Y[:, c0:c1, None].clamp(0, NB - 1)).squeeze(2).float()
                 M = M * (1.0 - tb)                      # 目标落在被封格的步不算，和训练同口径
             s1 += float((F.cross_entropy(lg, bt.Y[:, c0:c1], reduction='none') * M).sum())
@@ -733,16 +656,13 @@ def main():
     if os.environ.get('RESUME') and os.path.exists(CKPT_OUT):
         load_ckpt(model, CKPT_OUT)
         # 老权重没存过这些键，load_ckpt 会把它们关掉；本轮显式传的环境变量要盖回去
-        global HGUARD, HLONG, TT_GAP, TT_ON, HH_GAP, HH_ON, GN_GAP, GN_ON, OP_W
-        HGUARD = float(os.environ.get('HGUARD', HGUARD))
+        global HLONG, HARD_ON, ADJ_ON, EDGE_GAP, OP_W
         HLONG = float(os.environ.get('HLONG', HLONG))
-        TT_GAP = float(os.environ.get('TT_GAP', TT_GAP))
-        TT_ON = int(os.environ.get('TT_ON', TT_ON))
-        HH_GAP = float(os.environ.get('HH_GAP', HH_GAP))
-        HH_ON = int(os.environ.get('HH_ON', HH_ON))
-        GN_GAP = float(os.environ.get('GN_GAP', GN_GAP))
-        GN_ON = int(os.environ.get('GN_ON', GN_ON))
-        print('热启动', CKPT_OUT, 'HGUARD=%g TT=%g/%d HH=%g/%d' % (HGUARD, TT_GAP, TT_ON, HH_GAP, HH_ON), flush=True)
+        HARD_ON = int(os.environ.get('HARD_ON', HARD_ON))
+        ADJ_ON = int(os.environ.get('ADJ_ON', ADJ_ON))
+        EDGE_GAP = float(os.environ.get('EDGE_GAP', EDGE_GAP))
+        OP_W = float(os.environ.get('OP_W', OP_W))
+        print('热启动', CKPT_OUT, 'HARD=%d ADJ=%d 边缘间距=%g 宽=%g' % (HARD_ON, ADJ_ON, EDGE_GAP, NOTE_W), flush=True)
     ss_start = EPOCH - max(1, int(round(EPOCH * SS_FRAC))) if SS_FRAC > 0 else EPOCH
     opt = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=1e-4)
     fr = vidx[::max(1, len(vidx) // 8)][:8]          # 自回归 CE 只抽 8 首，逐音跑太慢
